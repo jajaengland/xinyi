@@ -1,4 +1,6 @@
-# Xinyi
+# Xinyi Legacy
+
+Xinyi Legacy is the original 32-bit Xinyi operating system. The new [Xinyi](https://github.com/jajaengland/xinyi-next) is a separate project with its own x86-64 kernel.
 
 Xinyi is an experimental 32-bit x86 operating system written in Rust and x86 assembly. It includes a text shell, a small multitasking desktop, FAT16 storage and protected filesystem applications.
 
@@ -34,7 +36,7 @@ Xinyi opens the desktop automatically after startup. Choose Shell with no apps r
 
 Apps use one folder per application: `/APPS/NOTEPAD/NOTEPAD.BIN` and `/APPS/NOTEPAD/NOTEPAD.APP`, with any assets alongside them. To install a new app, put its folder on the mounted FAT16 volume (for example `/INBOX/SAMPLE`), select it in Files, choose **Install** or right-click **Install app**, then confirm with **Y**. It appears in Apps immediately on reopening the launcher. To uninstall, select its folder inside `/APPS`, choose **Remove**, and confirm. Running apps must be closed first. Removal deletes the app folder and bundled files; documents elsewhere stay intact. **N** or Escape cancels either prompt.
 
-Bundles use an ASCII app ID of 1–8 letters/digits/underscores beginning with a letter. The folder, executable stem, and manifest stem must match; use either `.BIN` or `.ELF` plus `.APP`. For example, `SAMPLE/SAMPLE.BIN` and `SAMPLE/SAMPLE.APP`. Installation validates metadata and executable format, preserves the source, and refuses an existing installation. Updates can stage a newer version while retaining the previous bundle for rollback. Only trusted programs may install, update, roll back or remove apps. The physical shell also supports `app install /INBOX/SAMPLE` and `app remove /APPS/SAMPLE`.
+Bundles use an ASCII app ID of 1â€“8 letters/digits/underscores beginning with a letter. The folder, executable stem, and manifest stem must match; use either `.BIN` or `.ELF` plus `.APP`. For example, `SAMPLE/SAMPLE.BIN` and `SAMPLE/SAMPLE.APP`. Installation validates metadata and executable format, preserves the source, and refuses an existing installation. Updates can stage a newer version while retaining the previous bundle for rollback. Only trusted programs may install, update, roll back or remove apps. The physical shell also supports `app install /INBOX/SAMPLE` and `app remove /APPS/SAMPLE`.
 
 The current limits are 64 launcher apps, 64 entries per app tree, 1 MiB per file, 8 MiB total bundle data, and eight path components. Installation uses a reserved `/APPS/_STAGE` folder and publishes the final name only after copying succeeds. Removal first renames the app to `/APPS/_TRASH`. After an interrupted operation these reserved folders stay hidden from Apps and are preserved for manual recovery; a later operation refuses to overwrite them. This first version installs from the currently mounted volume; it does not download apps or access a second USB volume.
 
