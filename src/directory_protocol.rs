@@ -1,4 +1,20 @@
 // Shared bounded directory-listing ABI; unused slots and padding are initialized.
+pub const HIDE_VOLUME_FOLDER: u32 = 1 << 15;
+pub const USB_VOLUME_LIMIT: usize = 8;
+
+pub fn usb_volume_index(name: &[u8]) -> Option<usize> {
+    match name {
+        b"USB" => Some(0),
+        [b'U', b'S', b'B', digit @ b'2'..=b'8'] => Some(usize::from(*digit - b'1')),
+        _ => None,
+    }
+}
+
+pub fn is_usb_path(path: &[u8]) -> bool {
+    path.strip_prefix(b"/VOLUMES/").is_some_and(|rest| {
+        rest.split(|&b| b == b'/').next().and_then(usb_volume_index).is_some()
+    })
+}
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Entry {
@@ -8,6 +24,12 @@ pub struct Entry {
     pub flags: u32,
 }
 impl Entry {
+    /// Mounted-volume listings carry an ASCII drive letter in flags bits 8–15.
+    pub fn drive_letter(&self, fallback: u8) -> u8 {
+        let letter = (self.flags >> 8) as u8;
+        if letter.is_ascii_uppercase() { letter } else { fallback }
+    }
+
     pub const EMPTY: Self = Self {
         name: [0; 12],
         length: 0,

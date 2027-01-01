@@ -7,6 +7,8 @@ mod ata_poll;
 mod blockdev;
 #[path = "../src/bootdisk.rs"]
 mod bootdisk;
+#[path = "../src/fat32.rs"]
+mod fat32;
 #[path = "../src/disk_target.rs"]
 mod disk_target;
 #[path = "../src/fat16.rs"]

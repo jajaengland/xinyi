@@ -30,6 +30,17 @@ pub fn syscall(cs: u32, op: u32, pointer: u32, size: u32) -> u32 {
     set(request)
 }
 pub(crate) fn snapshot()->FileClipboard {unsafe {CLIP}}
+pub(crate) fn detach_usb(removed: u32) {
+    let clip = snapshot();
+    if (0..clip.count as usize).any(|i| {
+        let path = &clip.paths[i][..clip.lengths[i] as usize];
+        path.strip_prefix(b"/VOLUMES/").and_then(|rest| rest.split(|&byte| byte == b'/').next())
+            .and_then(crate::directory_protocol::usb_volume_index)
+            .is_some_and(|index| removed & (1 << index) != 0)
+    }) {
+        let _ = set(FileClipboard::new());
+    }
+}
 pub(crate) fn set(mut request:FileClipboard)->u32 {
     if request.count>32||request.cut>1{return (-22i32) as u32;}
     if request.count>0&&(!crate::diskfs::is_mounted()||request.volume!=crate::diskfs::volume_epoch()){return (-116i32) as u32;}

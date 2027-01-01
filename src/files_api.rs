@@ -50,6 +50,7 @@ pub(crate) fn error(error: Error) -> u32 {
     (match error {
         Error::OutOfMemory => -12,
         Error::Cancelled => -125,
+        Error::Disconnected => -19,
         Error::ProgramTooLarge | Error::ImageTooLarge => -27,
         Error::NotFound => -2,
         Error::ReadOnly => -13,
@@ -164,14 +165,7 @@ pub fn syscall(cs: u32, number: u32, first: u32, second: u32, third: u32) -> u32
     }
 }
 
-#[repr(C)]
-struct FileRequest {
-    path: u32,
-    path_length: u32,
-    data: u32,
-    length: u32,
-    volume: u32,
-}
+use crate::stream_protocol::FileRequest;
 pub fn large(cs: u32, number: u32, pointer: u32, size: u32, reserved: u32) -> u32 {
     let Some(image) = usermode::active_image(cs) else {
         return u32::MAX;

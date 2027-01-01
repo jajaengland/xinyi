@@ -57,8 +57,12 @@ pub fn checksum(bytes: &[u8]) -> u32 {
     })
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileSystem { Fat16, Fat32 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InstallPlan {
     pub disk_sectors: u32,
+    pub filesystem: FileSystem,
     pub preserve_data: bool,
     pub volume_sectors: u32,
     pub kernel: Kernel,
@@ -74,6 +78,10 @@ fn u32_at(bytes: &[u8], offset: usize) -> u32 {
     ])
 }
 pub fn plan(device: &dyn BlockDevice, kernel: Kernel) -> Result<InstallPlan> {
+    plan_for(device, kernel, FileSystem::Fat16)
+}
+
+pub fn plan_for(device: &dyn BlockDevice, kernel: Kernel, filesystem: FileSystem) -> Result<InstallPlan> {
     kernel.validate()?;
     if device.block_size() != 512 {
         return Err(Error::InvalidVolume);
@@ -110,17 +118,24 @@ pub fn plan(device: &dyn BlockDevice, kernel: Kernel) -> Result<InstallPlan> {
         }
         ranges[i] = (start, end);
     }
-    let fs = Fat16::new(device).ok().filter(|fs| fs.start_sector() >= 2048);
-    preserve &= fs.is_some();
+    let start = match filesystem {
+        FileSystem::Fat16 => Fat16::new(device).ok().map(|fs| fs.start_sector()),
+        FileSystem::Fat32 => crate::fat32::Fat32::new(device).ok().filter(|fs| !fs.gpt).map(|fs| fs.start),
+    }.filter(|&start| start >= 2048);
+    preserve &= start.is_some();
     let volume_sectors = if preserve {
-        let start = fs.unwrap().start_sector();
+        let start = start.unwrap();
         ranges.iter().find(|&&(lba, _)| lba == start).ok_or(Error::InvalidVolume)?.1 - start
     } else {
         fat16::require_full_disk(device)?;
-        FormatPlan::new(device.block_count())?.volume_sectors
+        match filesystem {
+            FileSystem::Fat16 => FormatPlan::new(device.block_count())?.volume_sectors,
+            FileSystem::Fat32 => crate::fat32::gpt::mbr_fat32_sectors(device)?,
+        }
     };
     Ok(InstallPlan {
         disk_sectors: device.block_count(),
+        filesystem,
         preserve_data: preserve,
         volume_sectors,
         kernel,
@@ -144,13 +159,16 @@ pub fn install(
     {
         return Err(Error::InvalidKernel);
     }
-    let mut actual = plan(device, expected.kernel)?;
+    let mut actual = plan_for(device, expected.kernel, expected.filesystem)?;
     actual.target = expected.target;
     if !expected.target.valid() || actual != expected {
         return Err(Error::DiskChanged);
     }
     if !expected.preserve_data {
-        fat16::format_disk(device, FormatPlan::new(expected.disk_sectors)?)?;
+        match expected.filesystem {
+            FileSystem::Fat16 => fat16::format_disk(device, FormatPlan::new(expected.disk_sectors)?)?,
+            FileSystem::Fat32 => crate::fat32::gpt::format_mbr_fat32(device)?,
+        }
     }
     let write = |lba: u32, bytes: &[u8; 512]| -> Result<()> {
         if !device.write_block(lba, bytes) {

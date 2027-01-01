@@ -1,3 +1,22 @@
+#[path = "mounted_volumes.rs"]
+mod volumes;
+pub(crate) use volumes::usb_mounted;
+pub(crate) fn attach_usb_volume() -> Result<()> { volumes::attach_usb(0) }
+pub(crate) fn detach_usb_volume(owner: Option<usize>) {
+    let removed = volumes::detach_usb(owner);
+    crate::file_clipboard::detach_usb(removed);
+}
+pub(crate) fn usb_owner_for_letter(letter: u8) -> Result<usize> {
+    let mut owner = None;
+    list_mounted_volumes(|name, assigned| {
+        if assigned == letter { owner = volumes::usb_owner(name); }
+    })?;
+    owner.ok_or(Error::NotFound)
+}
+pub(crate) fn attach_automatic_usb_volume(owner: usize) -> Result<()> {
+    if live_boot() { refuse_boot_alias(&crate::xhci::USB_DISKS[owner])?; }
+    volumes::attach_usb(owner)
+}
 // Mounted volume and RAM fallback. Serialized kernel access; no filesystem calls in IRQs.
 use crate::{
     ata::AtaDisk,
@@ -5,24 +24,62 @@ use crate::{
     fat16::{self, Error, Fat16, FormatPlan, Result, MAX_FILE_SIZE},
     println, vfs,
 };
+use core::sync::atomic::{AtomicBool, Ordering};
 static IDE_DISK: AtaDisk = AtaDisk::new(0);
 static mut SATA_DISK: Option<crate::ahci_check::Disk> = None;
 #[cfg(feature = "live")]
-static mut LIVE_DISK: Option<(crate::blockdev::RamDisk, crate::loader::Frames)> = None;
+static mut LIVE_DISK: Option<(crate::blockdev::RamDisk, Option<crate::loader::Frames>)> = None;
+#[cfg(feature = "live")]
+static mut BIOS_LIVE: bool = false;
+static SETUP_WRITES: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn live_boot() -> bool {
-    cfg!(feature = "live") && crate::bios::available()
+    #[cfg(feature = "live")]
+    {
+        (unsafe { BIOS_LIVE }) || crate::multiboot::efi_handoff().is_some_and(|handoff| handoff[1] != 0)
+    }
+    #[cfg(not(feature = "live"))]
+    false
+}
+
+pub(crate) fn boot_menu() -> bool {
+    let mut mode = [0; 4];
+    live_boot() && file_size("/SETUP.CFG") == Ok(mode.len())
+        && read_at("/SETUP.CFG", 0, &mut mode) == Ok(mode.len()) && &mode == b"menu"
+}
+
+pub(crate) fn native_writes_allowed() -> bool {
+    !live_boot() || SETUP_WRITES.load(Ordering::Relaxed)
+}
+
+// No apps or filesystem worker run on the physical setup screen.
+pub(crate) fn with_setup_writes<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
+    assert!(!SETUP_WRITES.swap(true, Ordering::Relaxed));
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) { SETUP_WRITES.store(false, Ordering::Relaxed); }
+    }
+    let _restore = Restore;
+    run()
 }
 
 #[cfg(feature = "live")]
 fn load_live() -> Result<()> {
     const BYTES: usize = 16 * 1024 * 1024;
+    if let Some([disk, bytes, ..]) = crate::multiboot::efi_handoff() {
+        if disk == 0 || bytes as usize != BYTES || disk.checked_add(bytes).is_none() { return Err(Error::Io); }
+        let data = unsafe { core::slice::from_raw_parts_mut(disk as *mut u8, BYTES) };
+        unsafe { LIVE_DISK = Some((crate::blockdev::RamDisk::new(data, 512), None)); }
+        mount()?;
+        crate::debug::write_str("Live: UEFI RAM volume ready\n");
+        return Ok(());
+    }
     let source = &crate::bios_disk::BOOT;
     if !source.init() || source.block_count() < (BYTES / 512) as u32 { return Err(Error::Io); }
     let frames = crate::loader::Frames::new(BYTES / 4096).ok_or(Error::OutOfMemory)?;
     let data = unsafe { core::slice::from_raw_parts_mut(frames.base() as *mut u8, BYTES) };
     if !source.copy_image(data) { return Err(Error::Io); }
-    unsafe { LIVE_DISK = Some((crate::blockdev::RamDisk::new(data, 512), frames)); }
+    unsafe { LIVE_DISK = Some((crate::blockdev::RamDisk::new(data, 512), Some(frames))); }
     mount()?;
     crate::debug::write_str("Live: RAM volume ready\n");
     Ok(())
@@ -47,13 +104,98 @@ enum Interface {
 static mut SELECTED: Option<crate::disk_target::Target> = None;
 static mut BOOT_SELECTED:bool=false;
 pub fn boot_selected()->bool {unsafe {*core::ptr::addr_of!(BOOT_SELECTED)}}
-static mut MOUNTED: Option<Fat16<'static>> = None;
+#[derive(Clone, Copy)]
+enum Volume<'a> {
+    Fat16(Fat16<'a>),
+    Fat32(crate::fat32::Fat32<'a>),
+}
+macro_rules! volume_reads {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $result:ty;)*) => {$(
+        fn $name(&self, $($arg: $ty),*) -> Result<$result> {
+            match self {
+                Self::Fat16(fs) => fs.$name($($arg),*),
+                Self::Fat32(fs) => fs.$name($($arg),*),
+            }
+        }
+    )*};
+}
+macro_rules! volume_writes {
+    ($($name:ident($($arg:ident: $ty:ty),*);)*) => {$(
+        fn $name(&self, $($arg: $ty),*) -> Result<()> {
+            match self {
+                Self::Fat16(fs) => fs.$name($($arg),*),
+                Self::Fat32(fs) => fs.$name($($arg),*),
+            }
+        }
+    )*};
+}
+impl<'a> Volume<'a> {
+    fn new(device: &'a dyn BlockDevice) -> Result<Self> {
+        match Fat16::new(device) {
+            Ok(fs) => Ok(Self::Fat16(fs)),
+            Err(Error::InvalidVolume) => crate::fat32::Fat32::new(device).map(Self::Fat32),
+            Err(error) => Err(error),
+        }
+    }
+    fn start_sector(&self) -> u32 {
+        match self { Self::Fat16(fs) => fs.start_sector(), Self::Fat32(fs) => fs.start }
+    }
+    fn label(&self) -> &'static str {
+        match self { Self::Fat16(_) => "FAT16", Self::Fat32(fs) if fs.gpt => "GPT FAT32 (read-only)", Self::Fat32(_) => "FAT32" }
+    }
+    fn list_entries(&self, path: &str, visit: impl FnMut(&[u8; 11], usize, bool)) -> Result<()> {
+        match self { Self::Fat16(fs) => fs.list_entries(path, visit), Self::Fat32(fs) => fs.list_entries(path, visit) }
+    }
+    fn read(&self, path: &str, output: &mut [u8; MAX_FILE_SIZE]) -> Result<usize> {
+        match self { Self::Fat16(fs) => fs.read(path, output), Self::Fat32(fs) => fs.read(path, 0, output, MAX_FILE_SIZE, true) }
+    }
+    fn read_program(&self, path: &str, output: &mut [u8]) -> Result<usize> {
+        match self { Self::Fat16(fs) => fs.read_program(path, output), Self::Fat32(fs) => fs.read(path, 0, output, fat16::MAX_PROGRAM_SIZE, true) }
+    }
+    fn read_image(&self, path: &str, output: &mut [u8]) -> Result<usize> {
+        match self { Self::Fat16(fs) => fs.read_image(path, output), Self::Fat32(fs) => fs.read(path, 0, output, crate::stream_protocol::MAX_FILE, true) }
+    }
+    volume_reads! {
+        is_directory(path: &str) -> ();
+        file_size(path: &str) -> usize;
+        read_at(path: &str, offset: u32, output: &mut [u8]) -> usize;
+    }
+    volume_writes! {
+        create(path: &str);
+        delete(path: &str);
+        rename(source: &str, destination: &str);
+        transfer_tree(source: &str, destination: &str, moving: bool, buffer: &mut [u8]);
+        write(path: &str, data: &[u8]);
+        save_large(path: &str, data: &[u8]);
+        save_image(path: &str, data: &[u8]);
+    }
+    fn mkdir(&self, path: &str) -> Result<()> {
+        match self { Self::Fat16(fs) => fs.mkdir(path), Self::Fat32(fs) => fs.mkdir(path) }
+    }
+    fn rmdir(&self, path: &str) -> Result<()> {
+        match self { Self::Fat16(fs) => fs.rmdir(path), Self::Fat32(fs) => fs.rmdir(path) }
+    }
+    fn write_at(&self, path: &str, offset: u32, data: &[u8]) -> Result<()> {
+        match self { Self::Fat16(fs) => fs.write_at(path, offset, data), Self::Fat32(_) => Err(Error::ReadOnly) }
+    }
+    fn resize_file(&self, path: &str, length: u32) -> Result<()> {
+        match self { Self::Fat16(fs) => fs.resize_file(path, length), Self::Fat32(_) => Err(Error::ReadOnly) }
+    }
+}
+
+static mut MOUNTED: Option<Volume<'static>> = None;
 static mut FORMAT_PENDING: Option<FormatPlan> = None;
 static mut VOLUME_EPOCH:u32=1;
+pub(crate) fn allocation_table() -> Option<(&'static dyn BlockDevice,u32,u32,u32,usize)> {
+    match unsafe {MOUNTED}? {
+        Volume::Fat16(fs)=>Some(fs.allocation_table()),
+        Volume::Fat32(fs)=>Some(fs.allocation_table()),
+    }
+}
 pub fn volume_epoch()->u32 {unsafe {VOLUME_EPOCH}}
 static mut CWD: crate::fs_path::Path = crate::fs_path::Path::ROOT;
 #[derive(Clone,Copy)]
-struct Drive {target:crate::disk_target::Target,interface:Interface,model:[u8;40],sectors:u32,fat:bool,apps:bool}
+struct Drive {target:crate::disk_target::Target,interface:Interface,model:[u8;40],sectors:u32,fat:Option<&'static str>,apps:bool}
 static mut DRIVES:[Option<Drive>;16]=[None;16];
 static mut DISCOVERED:bool=false;
 fn discover() {
@@ -63,8 +205,8 @@ fn discover() {
         if count==16 || drives[..count].iter().flatten().any(|d:&Drive|matches!(d.interface, Interface::Ide(c) if c==channel)&&d.target.drive()==target.drive()) {return;}
         let disk=AtaDisk::at(channel,target.drive());
         if disk.init() {
-            let fs=Fat16::new(&disk).ok();
-            drives[count]=Some(Drive{target,interface:Interface::Ide(channel),model:disk.model_name(),sectors:disk.block_count(),fat:fs.is_some(),apps:fs.is_some_and(|fs|fs.is_directory("/APPS").is_ok())});
+            let fs=Volume::new(&disk).ok();
+            drives[count]=Some(Drive{target,interface:Interface::Ide(channel),model:disk.model_name(),sectors:disk.block_count(),fat:fs.as_ref().map(Volume::label),apps:fs.is_some_and(|fs|fs.is_directory("/APPS").is_ok())});
             count+=1;
         }
     };
@@ -80,7 +222,7 @@ fn discover() {
     for (device, port) in crate::hardware::sata_devices() {
         if count == drives.len() { break; }
         let Some(disk) = crate::ahci_check::Disk::probe(device, port) else { continue };
-        let fs = Fat16::new(&disk).ok();
+        let fs = Volume::new(&disk).ok();
         let target = crate::disk_target::Target {
             bdf: (u32::from(device.bus) << 16) | (u32::from(device.slot) << 8) | u32::from(device.function),
             id: (u32::from(device.device) << 16) | u32::from(device.vendor),
@@ -88,7 +230,7 @@ fn discover() {
         };
         drives[count] = Some(Drive {
             target, interface: Interface::Sata(device, port), model: disk.geometry.model,
-            sectors: disk.block_count(), fat: fs.is_some(),
+            sectors: disk.block_count(), fat: fs.as_ref().map(Volume::label),
             apps: fs.is_some_and(|fs| fs.is_directory("/APPS").is_ok()),
         });
         count += 1;
@@ -97,6 +239,10 @@ fn discover() {
 }
 pub fn list_drives() {
     if live_boot() { println!("Drive 0: Live RAM session. Changes disappear after reboot."); return; }
+    if crate::multiboot::efi_data_partition().is_some() {
+        println!("Drive 0: Installed UEFI FAT32 system volume.");
+        return;
+    }
     discover();let drives=unsafe {*core::ptr::addr_of!(DRIVES)};
     println!("Available drives (use NUMBER to open):");
     if crate::bios_disk::BOOT.init() {
@@ -104,7 +250,7 @@ pub fn list_drives() {
     }
     for (index,drive) in drives.iter().enumerate() {if let Some(drive)=drive {
         println!("  {}: {} - {} MiB {}{}",index+1,core::str::from_utf8(&drive.model).unwrap_or("ATA disk").trim(),drive.sectors/2048,
-            if drive.fat {"FAT16"}else{"unformatted/unsupported"},if !boot_selected()&&target().ok()==Some(drive.target) {" [selected]"}else{""});
+            drive.fat.unwrap_or("unformatted/unsupported"),if !boot_selected()&&target().ok()==Some(drive.target) {" [selected]"}else{""});
     }}
     if drives[0].is_none() {println!("No supported IDE or SATA drives found.");}
 }
@@ -123,17 +269,63 @@ pub(crate) fn installer_drives() -> [Option<([u8; 40], u32)>; 16] {
         eligible.then_some((drive.model, drive.sectors))
     })
 }
+// Inspect without changing the mounted installation source.
+pub(crate) fn installer_partitions(number: usize) -> Result<Option<crate::fat32::gpt::Table>> {
+    with_installer_drive(number, |device| {
+        let mbr = crate::fat32::sector(device, 0)?;
+        if fat16::protective_mbr(&mbr) {
+            return crate::fat32::gpt::table(device).map(Some);
+        }
+        Ok(None)
+    })
+}
+
+pub(crate) fn installer_partition_plan(number: usize, target: crate::fat32::gpt::Partition)
+    -> Result<crate::fat32::gpt::InstallPreview>
+{
+    with_installer_drive(number, |device| crate::fat32::gpt::preview_install(device, target))
+}
+
+pub(crate) fn with_installer_drive<T>(number: usize, inspect: impl FnOnce(&dyn BlockDevice) -> Result<T>) -> Result<T> {
+    discover();
+    let drive = unsafe { DRIVES }.get(number.checked_sub(1).ok_or(Error::NotFound)?)
+        .copied().flatten().ok_or(Error::NotFound)?;
+    match drive.interface {
+        Interface::Ide(channel) => {
+            let disk = AtaDisk::at(channel, drive.target.drive());
+            if !disk.init() { return Err(Error::Io); }
+            refuse_boot_alias(&disk)?;
+            inspect(&disk)
+        }
+        Interface::Sata(controller, port) => {
+            let disk = crate::ahci_check::Disk::probe(controller, port).ok_or(Error::Io)?;
+            refuse_boot_alias(&disk)?;
+            inspect(&disk)
+        }
+    }
+}
 pub fn use_drive(number:usize,mount_it:bool)->Result<()> {
+    if crate::multiboot::efi_data_partition().is_some() {
+        return if number == 0 && mount_it { mount().map(|_| ()) } else { Err(Error::FirmwareDestination) };
+    }
     if live_boot() {
         return if number == 0 && mount_it { mount().map(|_| ()) } else { Err(Error::ReadOnly) };
     }
     if number==0 {
         if !mount_it {return Err(Error::FirmwareDestination);}
         if !crate::bios_disk::BOOT.init() {return Err(Error::Io);}
-        Fat16::new(&crate::bios_disk::BOOT)?;unmount()?;
+        Volume::new(&crate::bios_disk::BOOT)?;unmount()?;
         unsafe {BOOT_SELECTED=true;}
         mount()?;println!("Drive 0 ready: BIOS boot filesystem (persistent).");crate::system_sounds::play(crate::system_sounds::Event::Connect);return Ok(());
     }
+    select_native_drive(number, mount_it)
+}
+
+pub(crate) fn select_install_drive(number: usize) -> Result<()> {
+    if boot_menu() { select_native_drive(number, false) } else { use_drive(number, false) }
+}
+
+fn select_native_drive(number: usize, mount_it: bool) -> Result<()> {
     discover();
     let drive=number.checked_sub(1).and_then(|i|unsafe {(*core::ptr::addr_of!(DRIVES)).get(i).copied().flatten()}).ok_or(Error::NotFound)?;
     // Verify the new disk/filesystem before detaching the current one.
@@ -141,7 +333,7 @@ pub fn use_drive(number:usize,mount_it:bool)->Result<()> {
         Interface::Ide(channel) => {
             let candidate = AtaDisk::at(channel, drive.target.drive());
             if !candidate.init() { return Err(Error::Io); }
-            if mount_it { Fat16::new(&candidate)?; }
+            if mount_it { Volume::new(&candidate)?; }
             else { refuse_boot_alias(&candidate)?; }
             unmount()?;
             IDE_DISK.adopt(&candidate);
@@ -149,18 +341,58 @@ pub fn use_drive(number:usize,mount_it:bool)->Result<()> {
         }
         Interface::Sata(controller, port) => {
             let candidate = crate::ahci_check::Disk::probe(controller, port).ok_or(Error::Io)?;
-            if mount_it { Fat16::new(&candidate)?; }
+            if mount_it { Volume::new(&candidate)?; }
             else { refuse_boot_alias(&candidate)?; }
             unmount()?;
             unsafe { SATA_DISK = Some(candidate); }
         }
     }
     unsafe { SELECTED = Some(drive.target); BOOT_SELECTED = false; }
-    if mount_it {mount()?;println!("Drive {} ready. Files are persistent.",number);crate::system_sounds::play(crate::system_sounds::Event::Connect);}
+    if mount_it {mount()?;println!("Drive {} ready. {}", number, match unsafe { MOUNTED } { Some(Volume::Fat32(fs)) if fs.gpt => "GPT FAT32 is read-only.", Some(Volume::Fat32(_)) => "FAT32 file writes enabled.", _ => "Files are persistent." });crate::system_sounds::play(crate::system_sounds::Event::Connect);}
     else {println!("Selected drive {}.",number);}
     Ok(())
 }
+fn mount_efi_system(id: [u8; 16]) -> Result<()> {
+    let mut found = None;
+    for (controller, port) in crate::hardware::sata_devices() {
+        let Some(disk) = crate::ahci_check::Disk::probe(controller, port) else { continue; };
+        match crate::fat32::gpt::installed(&disk, id) {
+            Ok(Some(_)) if found.is_some() => return Err(Error::Corrupt),
+            Ok(Some(_)) => found = Some(disk),
+            Ok(None) | Err(Error::InvalidVolume | Error::Io) => (),
+            Err(error) => return Err(error),
+        }
+    }
+    let disk = found.ok_or(Error::NotFound)?;
+    unsafe { SATA_DISK = Some(disk); }
+    if let Err(error) = mount() {
+        unsafe { SATA_DISK = None; }
+        return Err(error);
+    }
+    crate::debug::write_str("UEFI: persistent FAT32 system volume ready\n");
+    Ok(())
+}
+
 pub fn startup_mount() {
+    #[cfg(feature = "live")]
+    if crate::bios::available() && crate::bios_disk::BOOT.init() {
+        let mut marker = [0; 4];
+        let live = Fat16::new(&crate::bios_disk::BOOT).is_ok_and(|volume| {
+            volume.file_size("/LIVE.CFG") == Ok(marker.len())
+                && volume.read_at("/LIVE.CFG", 0, &mut marker) == Ok(marker.len())
+                && &marker == b"live"
+        });
+        unsafe { BIOS_LIVE = live; }
+    }
+    if crate::multiboot::efi_handoff().is_some() && !live_boot() {
+        if let Some(id) = crate::multiboot::efi_data_partition() {
+            if let Err(error) = mount_efi_system(id) {
+                crate::debug::write_fmt(format_args!("UEFI system volume unavailable: {}\n", error.message()));
+                println!("UEFI system volume unavailable: {}", error.message());
+            }
+        }
+        return;
+    }
     #[cfg(feature = "live")]
     if live_boot() {
         if let Err(error) = load_live() { println!("Live session could not load: {}", error.message()); }
@@ -177,7 +409,7 @@ pub fn startup_mount() {
                         if let Some(candidate) = crate::ahci_check::Disk::probe(controller, port) {
                             let mut sector = [0; 512];
                             if candidate.read_block(0, &mut sector) && sector == boot_sector
-                                && Fat16::new(&candidate).is_ok() && unmount().is_ok()
+                                && Volume::new(&candidate).is_ok() && unmount().is_ok()
                             {
                                 unsafe { SATA_DISK = Some(candidate); BOOT_SELECTED = false; }
                                 if mount().is_ok() {
@@ -201,20 +433,44 @@ pub fn startup_mount() {
     }
     discover();let drives=unsafe {*core::ptr::addr_of!(DRIVES)};
     let app_drives=drives.iter().flatten().filter(|d|d.apps).count();
-    let fat_drives=drives.iter().flatten().filter(|d|d.fat).count();
-    let choice=drives.iter().position(|d|d.is_some_and(|d|if app_drives==1 {d.apps}else{app_drives==0&&fat_drives==1&&d.fat}));
+    let fat_drives=drives.iter().flatten().filter(|d|d.fat.is_some()).count();
+    let choice=drives.iter().position(|d|d.is_some_and(|d|if app_drives==1 {d.apps}else{app_drives==0&&fat_drives==1&&d.fat.is_some()}));
     if let Some(index)=choice {if use_drive(index+1,true).is_ok() {return;}}
     println!("Use disks, then use NUMBER to open a drive. No drive was formatted.");
 }
 fn reset_directory() {
+    volumes::reset();
     unsafe {
         VOLUME_EPOCH=VOLUME_EPOCH.wrapping_add(1).max(1);
         *core::ptr::addr_of_mut!(CWD) = crate::fs_path::Path::ROOT;
     }
 }
+fn resolve_path(text: &str, base: &crate::fs_path::Path) -> Result<crate::fs_path::Path> {
+    use crate::fs_path::{Path, MAX_DEPTH};
+    let [letter, b':', ..] = text.as_bytes() else { return Path::parse(text, base); };
+    let letter = letter.to_ascii_uppercase();
+    let tail = &text[2..];
+    if !letter.is_ascii_uppercase() || (!tail.is_empty() && !tail.starts_with(['/', '\\'])) {
+        return Err(Error::InvalidName);
+    }
+    // Normalize within the selected drive before adding its internal prefix.
+    let inside = Path::parse(tail, &Path::ROOT)?;
+    if letter == b'A' { return Ok(inside); }
+    let mut name = None;
+    list_mounted_volumes(|entry, assigned| {
+        if assigned == letter { name = Some(*entry); }
+    })?;
+    let name = name.ok_or(Error::NotFound)?;
+    if inside.depth > MAX_DEPTH - 2 { return Err(Error::PathTooDeep); }
+    let mut path = Path::ROOT;
+    path.names[0] = *b"VOLUMES    ";
+    path.names[1] = name;
+    path.names[2..2 + inside.depth].copy_from_slice(&inside.names[..inside.depth]);
+    path.depth = inside.depth + 2;
+    Ok(path)
+}
 fn absolute(text: &str, buffer: &mut [u8; crate::fs_path::MAX_PATH]) -> Result<usize> {
-    let base = unsafe { *core::ptr::addr_of!(CWD) };
-    Ok(crate::fs_path::Path::parse(text, &base)?.encode(buffer))
+    Ok(resolve_path(text, &directory())?.encode(buffer))
 }
 // Dispatcher-only snapshots; paths were already checked by cd/normalization.
 pub(crate) fn directory()->crate::fs_path::Path {unsafe {*core::ptr::addr_of!(CWD)}}
@@ -224,15 +480,19 @@ pub fn pwd(buffer: &mut [u8; crate::fs_path::MAX_PATH]) -> usize {
 }
 pub fn cd(text: &str) -> Result<()> {
     let base = unsafe { *core::ptr::addr_of!(CWD) };
-    let path = crate::fs_path::Path::parse(text, &base)?;
+    let path = resolve_path(text, &base)?;
     let mut buffer = [0; crate::fs_path::MAX_PATH];
     let length = path.encode(&mut buffer);
     let name = core::str::from_utf8(&buffer[..length]).unwrap();
-    let result = match unsafe { &*core::ptr::addr_of!(MOUNTED) } {
-        Some(fs) => fs.is_directory(name),
-        None => vfs::is_directory(name),
-    };
-    finish(result)?;
+    if let Some(result) = volumes::directory(name) {
+        result?;
+    } else {
+        let result = match unsafe { &*core::ptr::addr_of!(MOUNTED) } {
+            Some(fs) => fs.is_directory(name),
+            None => vfs::is_directory(name),
+        };
+        finish(result)?;
+    }
     unsafe {
         *core::ptr::addr_of_mut!(CWD) = path;
     }
@@ -261,6 +521,16 @@ fn sata_target(target: crate::disk_target::Target) -> Option<(crate::hardware_mo
 
 pub fn init_disk() -> Result<()> {
     if live_boot() { return Err(Error::ReadOnly); }
+    init_selected_disk()
+}
+
+pub(crate) fn init_install_disk() -> Result<()> {
+    let selected = unsafe { *core::ptr::addr_of!(SELECTED) };
+    if live_boot() && (is_mounted() || selected.is_none()) { return Err(Error::ReadOnly); }
+    init_selected_disk()
+}
+
+fn init_selected_disk() -> Result<()> {
     let selected = match target() {
         Ok(target) => target,
         Err(error) => {
@@ -321,6 +591,10 @@ pub fn report_target() {
     IDE_DISK.report();
 }
 pub fn select_command(arguments: &str) {
+    if crate::multiboot::efi_data_partition().is_some() {
+        println!("UEFI uses the installed system partition.");
+        return;
+    }
     if live_boot() { println!("Physical drive selection is disabled in the Live session."); return; }
     if is_mounted() {
         println!("Unmount the filesystem before changing the disk target.");
@@ -390,17 +664,31 @@ pub fn cancel_format() {
     }
 }
 pub fn refuse_sata_boot_target() -> Result<()> {
+    if crate::multiboot::efi_data_partition().is_some() { return Err(Error::FirmwareDestination); }
     if sata_selected() { refuse_boot_alias(device()) } else { Ok(()) }
 }
 
+pub(crate) fn refuse_install_target() -> Result<()> {
+    if live_boot() { refuse_boot_alias(device()) } else { refuse_sata_boot_target() }
+}
+
 fn refuse_boot_alias(candidate: &dyn BlockDevice) -> Result<()> {
-    if !crate::bios::available() { return Ok(()); }
     let mut boot = [0; 512];
     let mut selected = [0; 512];
-    if !crate::bios_disk::BOOT.read_block(0, &mut boot) || !candidate.read_block(0, &mut selected) {
-        return Err(Error::Io);
+    if crate::bios::available() {
+        if !crate::bios_disk::BOOT.read_block(0, &mut boot) || !candidate.read_block(0, &mut selected) {
+            return Err(Error::Io);
+        }
+        return if boot == selected { Err(Error::FirmwareDestination) } else { Ok(()) };
     }
-    if boot == selected { Err(Error::FirmwareDestination) } else { Ok(()) }
+    #[cfg(feature = "live")]
+    if live_boot() {
+        let (source, _) = unsafe { (&*core::ptr::addr_of!(LIVE_DISK)).as_ref() }.ok_or(Error::Io)?;
+        if !source.read_block(0, &mut boot) || !candidate.read_block(0, &mut selected) { return Err(Error::Io); }
+        // Hybrid media has an extra ESP entry after the first MBR partition.
+        if boot[..462] == selected[..462] { return Err(Error::FirmwareDestination); }
+    }
+    Ok(())
 }
 
 pub fn prepare_format() -> Result<FormatPlan> {
@@ -441,23 +729,31 @@ pub fn mount() -> Result<u32> {
     #[cfg(feature = "live")]
     if live_boot() {
         let (disk, _) = unsafe { (&*core::ptr::addr_of!(LIVE_DISK)).as_ref() }.ok_or(Error::Io)?;
-        let fs = Fat16::new(disk)?;
+        let fs = Volume::new(disk)?;
         let start = fs.start_sector();
         unsafe { MOUNTED = Some(fs); }
         reset_directory();
         return Ok(start);
     }
+    if let Some(id) = crate::multiboot::efi_data_partition() {
+        if !sata_selected() { return Err(Error::InvalidVolume); }
+        let fs = crate::fat32::gpt::installed(device(), id)?.ok_or(Error::NotFound)?;
+        let start = fs.start;
+        unsafe { MOUNTED = Some(Volume::Fat32(fs)); }
+        reset_directory();
+        return Ok(start);
+    }
     let fs=if boot_selected() {
         if !crate::bios_disk::BOOT.init() {return Err(Error::Io);}
-        Fat16::new(&crate::bios_disk::BOOT)?
-    }else{init_disk()?;Fat16::new(device())?};
+        Volume::new(&crate::bios_disk::BOOT)?
+    }else{init_disk()?;Volume::new(device())?};
     let start = fs.start_sector();
     let has_apps=fs.is_directory("/APPS").is_ok();
     let selected=if boot_selected() {None}else{target().ok()};
     unsafe {
         *core::ptr::addr_of_mut!(MOUNTED) = Some(fs);
         for drive in (&mut *core::ptr::addr_of_mut!(DRIVES)).iter_mut().flatten() {
-            if Some(drive.target)==selected {drive.fat=true;drive.apps=has_apps;}
+            if Some(drive.target)==selected {drive.fat=Some(fs.label());drive.apps=has_apps;}
         }
     }
     reset_directory();
@@ -491,6 +787,7 @@ pub fn create(name: &str) -> Result<()> {
     let mut buffer = [0; crate::fs_path::MAX_PATH];
     let length = absolute(name, &mut buffer)?;
     let name = core::str::from_utf8(&buffer[..length]).unwrap();
+    if volumes::reserved(name) { return Err(Error::ReadOnly); }
     let result = match unsafe { &*core::ptr::addr_of!(MOUNTED) } {
         Some(fs) => fs.create(name),
         None => vfs::create(name),
@@ -501,6 +798,7 @@ pub fn write(name: &str, data: &[u8]) -> Result<()> {
     let mut buffer = [0; crate::fs_path::MAX_PATH];
     let length = absolute(name, &mut buffer)?;
     let name = core::str::from_utf8(&buffer[..length]).unwrap();
+    if volumes::reserved(name) { return Err(Error::ReadOnly); }
     let result = match unsafe { &*core::ptr::addr_of!(MOUNTED) } {
         Some(fs) => fs.write(name, data),
         None => vfs::write(name, data),
@@ -511,6 +809,7 @@ pub fn delete(name: &str) -> Result<()> {
     let mut buffer = [0; crate::fs_path::MAX_PATH];
     let length = absolute(name, &mut buffer)?;
     let name = core::str::from_utf8(&buffer[..length]).unwrap();
+    if volumes::reserved(name) { return Err(Error::ReadOnly); }
     let result = match unsafe { &*core::ptr::addr_of!(MOUNTED) } {
         Some(fs) => fs.delete(name),
         None => vfs::delete(name),
@@ -521,6 +820,7 @@ pub fn read(name: &str, output: &mut [u8; MAX_FILE_SIZE]) -> Result<usize> {
     let mut buffer = [0; crate::fs_path::MAX_PATH];
     let length = absolute(name, &mut buffer)?;
     let name = core::str::from_utf8(&buffer[..length]).unwrap();
+    if let Some(result) = volumes::read(name, |fs, name| fs.read(name, output)) { return result; }
     let result = match unsafe { &*core::ptr::addr_of!(MOUNTED) } {
         Some(fs) => fs.read(name, output),
         None => vfs::read(name, output),
@@ -531,6 +831,7 @@ pub fn read_program(name: &str, output: &mut [u8]) -> Result<usize> {
     let mut buffer = [0; crate::fs_path::MAX_PATH];
     let length = absolute(name, &mut buffer)?;
     let name = core::str::from_utf8(&buffer[..length]).unwrap();
+    if let Some(result) = volumes::read(name, |fs, name| fs.read_program(name, output)) { return result; }
     let result = match unsafe { &*core::ptr::addr_of!(MOUNTED) } {
         Some(fs) => fs.read_program(name, output),
         None => match output.get_mut(..MAX_FILE_SIZE) {
@@ -544,6 +845,7 @@ pub fn mkdir(name: &str) -> Result<()> {
     let mut buffer = [0; crate::fs_path::MAX_PATH];
     let length = absolute(name, &mut buffer)?;
     let name = core::str::from_utf8(&buffer[..length]).unwrap();
+    if volumes::reserved(name) { return Err(Error::ReadOnly); }
     let result = match unsafe { &*core::ptr::addr_of!(MOUNTED) } {
         Some(fs) => fs.mkdir(name),
         None => vfs::mkdir(name),
@@ -552,29 +854,54 @@ pub fn mkdir(name: &str) -> Result<()> {
 }
 pub fn rmdir(name: &str) -> Result<()> {
     let base = unsafe { *core::ptr::addr_of!(CWD) };
-    let path = crate::fs_path::Path::parse(name, &base)?;
+    let path = resolve_path(name, &base)?;
     if path.contains(&base)||crate::multitask::directory_in_use(&path)||crate::pty::directory_in_use(&path) {
         return Err(Error::DirectoryBusy);
     }
     let mut buffer = [0; crate::fs_path::MAX_PATH];
     let length = path.encode(&mut buffer);
     let name = core::str::from_utf8(&buffer[..length]).unwrap();
+    if volumes::reserved(name) { return Err(Error::ReadOnly); }
     let result = match unsafe { &*core::ptr::addr_of!(MOUNTED) } {
         Some(fs) => fs.rmdir(name),
         None => vfs::rmdir(name),
     };
     finish(result)
 }
-pub fn list(path: &str, visit: impl FnMut(&[u8; 11], usize, bool)) -> Result<()> {
+pub(crate) fn list_mounted_volumes(mut visit: impl FnMut(&[u8; 11], u8)) -> Result<()> {
+    let mut next_internal = b'B';
+    volumes::list("/VOLUMES", &mut |name, _, _| {
+        let length = name.iter().position(|&byte| byte == b' ').unwrap_or(name.len());
+        let letter = if let Some(slot) = crate::directory_protocol::usb_volume_index(&name[..length]) {
+            // USB slots can have holes after removal. Keep their letter offsets.
+            next_internal + slot as u8
+        } else {
+            let letter = next_internal;
+            next_internal += 1;
+            letter
+        };
+        visit(name, letter);
+    }).unwrap_or(Ok(()))
+}
+
+pub fn list(path: &str, mut visit: impl FnMut(&[u8; 11], usize, bool)) -> Result<()> {
+    list_with_options(path, true, &mut visit)
+}
+
+pub(crate) fn list_with_options(path: &str, include_volume_folder: bool, mut visit: impl FnMut(&[u8; 11], usize, bool)) -> Result<()> {
     let mut buffer = [0; crate::fs_path::MAX_PATH];
     let length = absolute(path, &mut buffer)?;
     let path = core::str::from_utf8(&buffer[..length]).unwrap();
+    if let Some(result) = volumes::list(path, &mut visit) { return result; }
     let result = match unsafe { &*core::ptr::addr_of!(MOUNTED) } {
-        Some(fs) => fs.list_entries(path, visit),
-        None => vfs::list_entries(path, visit),
+        Some(fs) => fs.list_entries(path, &mut visit),
+        None => vfs::list_entries(path, &mut visit),
     };
-    finish(result)
+    finish(result)?;
+    if include_volume_folder { volumes::add_root(path, visit); }
+    Ok(())
 }
+
 pub fn test() {
     if boot_selected() {
         report_target();let mut sector=[0;512];
@@ -649,9 +976,24 @@ pub fn scan() {
 /// Transfers stay on the mounted volume and never replace an existing name.
 pub fn transfer(source:&str,destination:&str,operation:u32)->Result<()> {
     if operation>2 {return Err(Error::InvalidName);}
-    let base=directory();let from=crate::fs_path::Path::parse(source,&base)?;let to=crate::fs_path::Path::parse(destination,&base)?;
+    let base=directory();let from=resolve_path(source,&base)?;let to=resolve_path(destination,&base)?;
     let mut src=[0;crate::fs_path::MAX_PATH];let n=from.encode(&mut src);let source=core::str::from_utf8(&src[..n]).unwrap();
     let mut dst=[0;crate::fs_path::MAX_PATH];let n=to.encode(&mut dst);let destination=core::str::from_utf8(&dst[..n]).unwrap();
+    if volumes::reserved(destination) { return Err(Error::ReadOnly); }
+    if volumes::reserved(source) {
+        if operation != 1 { return Err(Error::ReadOnly); }
+        let size = file_size(source)?;
+        if size > crate::stream_protocol::MAX_FILE { return Err(Error::TooLarge); }
+        let frames = crate::loader::Frames::new(size.max(1).div_ceil(4096)).ok_or(Error::OutOfMemory)?;
+        let data = unsafe { core::slice::from_raw_parts_mut(frames.base() as *mut u8, size) };
+        crate::debug::write_str("Storage: reading copy source from secondary volume\n");
+        if read_image(source, data)? != size { return Err(Error::Io); }
+        // Honour the existing copy contract: never replace a destination.
+        create(destination)?;
+        let result = save_image(destination, data);
+        if result.is_err() { let _ = delete(destination); }
+        return result;
+    }
     let Some(fs)=(unsafe {(&*core::ptr::addr_of!(MOUNTED)).as_ref()}) else{return Err(Error::InvalidVolume);};
     if operation!=1 {
         match fs.is_directory(source) {
@@ -668,10 +1010,12 @@ pub fn transfer(source:&str,destination:&str,operation:u32)->Result<()> {
 }
 pub fn directory_exists(name:&str)->Result<()> {
     let mut bytes=[0;crate::fs_path::MAX_PATH];let n=absolute(name,&mut bytes)?;
+    if let Some(result) = volumes::directory(core::str::from_utf8(&bytes[..n]).unwrap()) { return result; }
     let result=match unsafe{&*core::ptr::addr_of!(MOUNTED)} {Some(fs)=>fs.is_directory(core::str::from_utf8(&bytes[..n]).unwrap()),None=>Err(Error::InvalidVolume)};finish(result)
 }
 pub fn save_image(name:&str,data:&[u8])->Result<()> {
     let mut bytes=[0;crate::fs_path::MAX_PATH];let n=absolute(name,&mut bytes)?;
+    if volumes::reserved(core::str::from_utf8(&bytes[..n]).unwrap()) { return Err(Error::ReadOnly); }
     let result=match unsafe{&*core::ptr::addr_of!(MOUNTED)} {Some(fs)=>fs.save_image(core::str::from_utf8(&bytes[..n]).unwrap(),data),None=>Err(Error::InvalidVolume)};finish(result)
 }
 
@@ -679,6 +1023,8 @@ pub fn save_image(name:&str,data:&[u8])->Result<()> {
 pub fn read_executable(name:&str,output:&mut[u8])->Result<usize> {let mut resolved=[0;105];read_executable_resolved(name,output,&mut resolved).map(|(size,_)|size)}
 pub fn read_executable_resolved(name:&str,output:&mut[u8],resolved:&mut[u8;105])->Result<(usize,usize)> {
     fn candidate(path:&str,output:&mut[u8],resolved:&mut[u8;105])->Result<(usize,usize)> {
+        let n = absolute(path, resolved)?;
+        if volumes::reserved(core::str::from_utf8(&resolved[..n]).unwrap()) { return Err(Error::ReadOnly); }
         match read_image(path,output) {
             Ok(size)=>{let n=absolute(path,resolved)?;Ok((size,n))},
             Err(Error::NotFound) if path.len()>6 && path[..6].eq_ignore_ascii_case("/APPS/") && !path[6..].contains('/')=>{
@@ -706,8 +1052,8 @@ pub fn read_executable_resolved(name:&str,output:&mut[u8],resolved:&mut[u8;105])
 }
 
 
-pub fn file_size(name:&str)->Result<usize>{let mut bytes=[0;crate::fs_path::MAX_PATH];let n=absolute(name,&mut bytes)?;let name=core::str::from_utf8(&bytes[..n]).unwrap();let result=match unsafe{&*core::ptr::addr_of!(MOUNTED)}{Some(fs)=>fs.file_size(name),None=>Err(Error::InvalidVolume)};finish(result)}
-pub fn save_large(name:&str,data:&[u8])->Result<()>{let mut bytes=[0;crate::fs_path::MAX_PATH];let n=absolute(name,&mut bytes)?;let name=core::str::from_utf8(&bytes[..n]).unwrap();let result=match unsafe{&*core::ptr::addr_of!(MOUNTED)}{Some(fs)=>fs.save_large(name,data),None=>Err(Error::InvalidVolume)};finish(result)}
+pub fn file_size(name:&str)->Result<usize>{let mut bytes=[0;crate::fs_path::MAX_PATH];let n=absolute(name,&mut bytes)?;let name=core::str::from_utf8(&bytes[..n]).unwrap();if let Some(result) = volumes::read(name, |fs, path| fs.file_size(path)) { return result; }let result=match unsafe{&*core::ptr::addr_of!(MOUNTED)}{Some(fs)=>fs.file_size(name),None=>Err(Error::InvalidVolume)};finish(result)}
+pub fn save_large(name:&str,data:&[u8])->Result<()>{let mut bytes=[0;crate::fs_path::MAX_PATH];let n=absolute(name,&mut bytes)?;let name=core::str::from_utf8(&bytes[..n]).unwrap();if volumes::reserved(name) {return Err(Error::ReadOnly);}let result=match unsafe{&*core::ptr::addr_of!(MOUNTED)}{Some(fs)=>fs.save_large(name,data),None=>Err(Error::InvalidVolume)};finish(result)}
 
 // Physical-console-only audit: the desktop worker must have released every FS reference.
 #[derive(Clone, Copy)]
@@ -745,6 +1091,10 @@ pub fn check_command(argument: &str) {
 }
 fn check_selected(argument: &str) -> Result<()> {
     use fat16::check::{scan,repair_orphans,WORKSPACE_WORDS};
+    if matches!(unsafe { MOUNTED }, Some(Volume::Fat32(_))) {
+        println!("fsck supports FAT16 only.");
+        return Ok(());
+    }
     // Confirmation is one-shot, including failure and target changes.
     let pending = unsafe { REPAIR_PENDING };
     cancel_repair();
@@ -801,18 +1151,21 @@ fn check_selected(argument: &str) -> Result<()> {
 pub fn read_at(path:&str,offset:u32,output:&mut[u8])->Result<usize> {
     let mut name=[0;crate::fs_path::MAX_PATH];let n=absolute(path,&mut name)?;
     let path=core::str::from_utf8(&name[..n]).unwrap();
+    if let Some(result) = volumes::read(path, |fs, path| fs.read_at(path, offset, output)) { return result; }
     let result=match unsafe {&*core::ptr::addr_of!(MOUNTED)} {Some(fs)=>fs.read_at(path,offset,output),None=>Err(Error::InvalidVolume)};
     finish(result)
 }
 pub fn write_at(path:&str,offset:u32,input:&[u8])->Result<()> {
     let mut name=[0;crate::fs_path::MAX_PATH];let n=absolute(path,&mut name)?;
     let path=core::str::from_utf8(&name[..n]).unwrap();
+    if volumes::reserved(path) { return Err(Error::ReadOnly); }
     let result=match unsafe {&*core::ptr::addr_of!(MOUNTED)} {Some(fs)=>fs.write_at(path,offset,input),None=>Err(Error::InvalidVolume)};
     finish(result)
 }
 pub fn resize_file(path:&str,length:u32)->Result<()> {
     let mut name=[0;crate::fs_path::MAX_PATH];let n=absolute(path,&mut name)?;
     let path=core::str::from_utf8(&name[..n]).unwrap();
+    if volumes::reserved(path) { return Err(Error::ReadOnly); }
     let result=match unsafe {&*core::ptr::addr_of!(MOUNTED)} {Some(fs)=>fs.resize_file(path,length),None=>Err(Error::InvalidVolume)};
     finish(result)
 }
@@ -821,6 +1174,7 @@ pub fn resize_file(path:&str,length:u32)->Result<()> {
 pub fn read_image(name:&str,output:&mut[u8])->Result<usize> {
     let mut path=[0;crate::fs_path::MAX_PATH];let n=absolute(name,&mut path)?;
     let path=core::str::from_utf8(&path[..n]).unwrap();
+    if let Some(result) = volumes::read(path, |fs, path| fs.read_image(path, output)) { return result; }
     let result=match unsafe {&*core::ptr::addr_of!(MOUNTED)} {
         Some(fs)=>fs.read_image(path,output),
         None=>match output.get_mut(..MAX_FILE_SIZE) {

@@ -395,8 +395,15 @@ pub struct Disk {
 }
 
 impl Disk {
+    pub(crate) fn same_port(&self, other: &Self) -> bool {
+        self.index == other.index && (self.device.bus, self.device.slot, self.device.function)
+            == (other.device.bus, other.device.slot, other.device.function)
+    }
+
     pub fn probe(device: Device, index: usize) -> Option<Self> {
-        let geometry = with_port(device, index, geometry).ok()?;
+        let geometry = with_port(device, index, geometry).map_err(|reason| {
+            crate::debug::write_fmt(format_args!("AHCI port {}: {}\n", index, reason));
+        }).ok()?;
         let limit = if geometry.extended {
             u64::from(u32::MAX)
         } else {
@@ -417,10 +424,12 @@ impl Disk {
         })
     }
 
-    fn transfer(&self, lba: u32, input: Option<&[u8]>, output: Option<&mut [u8]>) -> bool {
-        if u64::from(lba) >= self.geometry.sectors
-            || input.is_some_and(|b| b.len() < 512)
-            || output.as_ref().is_some_and(|b| b.len() < 512)
+    fn transfer(&self, lba: u32, count: u8, input: Option<&[u8]>, output: Option<&mut [u8]>) -> bool {
+        if !(1..=8).contains(&count) { return false; }
+        let size = count as usize * 512;
+        if u64::from(lba) + u64::from(count) > self.geometry.sectors
+            || input.is_some_and(|b| b.len() < size)
+            || output.as_ref().is_some_and(|b| b.len() < size)
         {
             return false;
         }
@@ -428,7 +437,7 @@ impl Disk {
             let data = (base + 4096) as *mut u8;
             if let Some(input) = input {
                 unsafe {
-                    ptr::copy_nonoverlapping(input.as_ptr(), data, 512);
+                    ptr::copy_nonoverlapping(input.as_ptr(), data, size);
                 }
             }
             issue(
@@ -436,16 +445,16 @@ impl Disk {
                 base,
                 Some(Range {
                     lba: u64::from(lba),
-                    count: 1,
+                    count,
                     extended: self.geometry.extended,
                     write: input.is_some(),
                 }),
                 0,
-                512,
+                size as u32,
             )?;
             if let Some(output) = output {
                 unsafe {
-                    ptr::copy_nonoverlapping(data, output.as_mut_ptr(), 512);
+                    ptr::copy_nonoverlapping(data, output.as_mut_ptr(), size);
                 }
             }
             Ok(())
@@ -454,6 +463,7 @@ impl Disk {
         if input.is_some() {
             crate::bios_disk::invalidate_cache();
         }
+        if result {crate::disk_io::record(input.is_some(),u32::from(count));}
         crate::disk_io::checkpoint();
         result
     }
@@ -461,11 +471,17 @@ impl Disk {
 
 impl crate::blockdev::BlockDevice for Disk {
     fn read_block(&self, lba: u32, buffer: &mut [u8]) -> bool {
-        self.transfer(lba, None, Some(buffer))
+        self.transfer(lba, 1, None, Some(buffer))
+    }
+    fn read_blocks(&self, lba: u32, buffer: &mut [u8]) -> bool {
+        buffer.len() % 512 == 0 && buffer.chunks_mut(4096).enumerate().all(|(index, chunk)| {
+            lba.checked_add(index as u32 * 8).is_some_and(|block|
+                self.transfer(block, (chunk.len() / 512) as u8, None, Some(chunk)))
+        })
     }
     fn write_block(&self, lba: u32, buffer: &[u8]) -> bool {
-        if crate::diskfs::live_boot() { return false; }
-        self.transfer(lba, Some(buffer), None)
+        if !crate::diskfs::native_writes_allowed() { return false; }
+        self.transfer(lba, 1, Some(buffer), None)
     }
     fn block_size(&self) -> usize {
         512

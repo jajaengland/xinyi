@@ -9,6 +9,7 @@ pub const MAX_PROGRAM_SIZE: usize = 64 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Io,
+    Disconnected,
     Cancelled,
     InvalidVolume,
     InvalidName,
@@ -46,6 +47,7 @@ impl Error {
             Self::RepairConfirmationRequired => "run fsck repair-orphans, then fsck confirm immediately",
             Self::Cancelled => "operation cancelled",
             Self::Io => "disk I/O failed (or timed out)",
+            Self::Disconnected => "USB storage disconnected",
             Self::InvalidVolume => "no supported FAT16 volume",
             Self::InvalidName => "use an ASCII 8.3 filename (for example NOTE.TXT)",
             Self::NotFound => "file not found",
@@ -298,6 +300,10 @@ pub struct Fat16<'a> {
     directory_len: usize,
     directory_readonly: bool,
 }
+pub(crate) fn protective_mbr(sector: &[u8; 512]) -> bool {
+    sector[510..512] == [0x55, 0xaa]
+        && sector[446..510].chunks_exact(16).any(|entry| entry[4] == 0xee)
+}
 impl<'a> Fat16<'a> {
     // Accept a whole-volume image or the first primary MBR FAT16 partition.
     pub fn new(device: &'a dyn BlockDevice) -> Result<Self> {
@@ -311,6 +317,7 @@ impl<'a> Fat16<'a> {
         if !device.read_block(0, &mut sector) {
             return Err(Error::Io);
         }
+        if protective_mbr(&sector) { return Err(Error::InvalidVolume); }
         if let Ok(fs) = Self::at(device, 0, device.block_count(), &sector, check_headers) {
             return Ok(fs);
         }
@@ -339,7 +346,7 @@ impl<'a> Fat16<'a> {
         }
         Err(Error::InvalidVolume)
     }
-    fn at(device: &'a dyn BlockDevice, start: u32, limit: u32, b: &[u8; 512], check_headers: bool) -> Result<Self> {
+    pub(crate) fn at(device: &'a dyn BlockDevice, start: u32, limit: u32, b: &[u8; 512], check_headers: bool) -> Result<Self> {
         let spc = b[13] as u32;
         let reserved = u16_at(b, 14) as u32;
         let fats = b[16] as u32;
@@ -391,6 +398,10 @@ impl<'a> Fat16<'a> {
             }
         }
         Ok(fs)
+    }
+    #[cfg(not(test))]
+    pub(crate) fn allocation_table(&self) -> (&'a dyn BlockDevice,u32,u32,u32,usize) {
+        (self.device,self.fat_start,self.clusters,self.sectors_per_cluster,2)
     }
     pub fn start_sector(&self) -> u32 {
         self.start
