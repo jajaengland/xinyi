@@ -1,6 +1,9 @@
 //! Read-only hardware inventory shared by the kernel and the Hardware app.
 pub const CAPACITY: usize = 64;
 pub const NO_AUDIO: u32 = u32::MAX;
+pub const SAVE_REPORT: u32 = 1;
+pub const CHECK_SATA: u32 = 2;
+pub const CHECK_USB: u32 = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy)]

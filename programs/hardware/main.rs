@@ -103,6 +103,7 @@ struct Browser {
     len: usize,
     save: Button,
     extended: Button,
+    usb: Button,
 }
 impl Browser {
     fn rebuild(&mut self) {
@@ -184,8 +185,9 @@ impl Browser {
             3 if self.inventory.storage == 1 => b"Mounted through BIOS boot drive services",
             3 if self.inventory.storage == 2 => b"Mounted through the native IDE driver",
             3 if self.inventory.storage == 3 => b"Mounted through the native AHCI driver",
+            3 if self.inventory.storage == 4 => b"Live RAM volume (temporary)",
             3 => b"No disk volume mounted",
-            4 => b"Native USB drivers unavailable",
+            4 => b"Use Check USB & Save to run the xHCI diagnostic",
             5 if self.inventory.network != 0 => b"RTL8139 network driver active",
             5 => b"Networking inactive",
             _ => b"Bridges and other detected devices",
@@ -193,14 +195,20 @@ impl Browser {
         let _ = text.write_str(core::str::from_utf8(description).unwrap_or(""));
     }
 
-    fn save_report(&self, extended: bool) {
+    fn save_report(&self, mode: u32) {
         let volume = xinyi::directory::volume();
-        let result = xinyi::syscall(107, if extended { 2 } else { 1 }, volume, 0);
+        let result = xinyi::syscall(107, mode, volume, 0);
         match result {
             0..=99 => {
                 let path = hardware::report_path(result as u32);
-                let mut message = *b"Saved /HARDWARE.TXT on the mounted drive.";
-                message[6..19].copy_from_slice(&path);
+                let destination = if self.inventory.storage == 4 {
+                    "in Live RAM. It will be lost on reboot."
+                } else {
+                    "on the mounted drive."
+                };
+                let mut message = Text::new();
+                let _ = write!(message, "Saved {} {}", core::str::from_utf8(&path).unwrap(), destination);
+                let message = message.bytes();
                 xinyi::syscall(105, 0, message.as_ptr() as u32, message.len() as u32);
             }
             -17 => {
@@ -230,7 +238,7 @@ impl Browser {
             &[
                 Draw::rect(0, 0, 600, 400, 0xf3f6f8),
                 Draw::rect(0, 0, 600, 36, 0x203e52),
-                Draw::label(16, 10, 560, 0xffffff, b"Detected hardware"),
+                Draw::label(16, 10, 218, 0xffffff, b"Detected hardware"),
                 Draw::rect(8, TOP as u32, 584, (VISIBLE as i32 * STEP) as u32, 0xffffff),
             ],
         );
@@ -339,6 +347,7 @@ impl Browser {
             ],
         );
         gui::button_flat(w, &self.extended, b"Check SATA & Save", false);
+        gui::button_flat(w, &self.usb, b"Check USB & Save", false);
         gui::button_flat(w, &self.save, b"Save Report", true);
         window::present(w);
     }
@@ -378,6 +387,7 @@ fn main() -> u32 {
         len: 0,
         save: Button::new(Rect::new(452, 364, 132, 26)),
         extended: Button::new(Rect::new(420, 5, 164, 26)),
+        usb: Button::new(Rect::new(248, 5, 164, 26)),
     };
     app.rebuild();
     let mut buttons = 0;
@@ -394,12 +404,13 @@ fn main() -> u32 {
                     buttons = e.buttons;
                     app.save.reset(e.buttons);
                     app.extended.reset(e.buttons);
+                    app.usb.reset(e.buttons);
                     break;
                 }
                 window::KEY => match e.code as u16 {
                     27 => return 0,
                     83 | 115 if e.code & key::CTRL != 0 => {
-                        app.save_report(e.code & key::SHIFT != 0);
+                        app.save_report(if e.code & key::SHIFT != 0 { hardware::CHECK_SATA } else { hardware::SAVE_REPORT });
                         break;
                     }
                     10 | 32 => {
@@ -442,11 +453,14 @@ fn main() -> u32 {
                         app.save.pressed,
                         app.extended.hover,
                         app.extended.pressed,
+                        app.usb.hover,
+                        app.usb.pressed,
                     );
                     let save = app.save.pointer(e.x, e.y, e.buttons);
                     let extended = app.extended.pointer(e.x, e.y, e.buttons);
-                    if save || extended {
-                        app.save_report(extended);
+                    let usb = app.usb.pointer(e.x, e.y, e.buttons);
+                    if save || extended || usb {
+                        app.save_report(if usb { hardware::CHECK_USB } else if extended { hardware::CHECK_SATA } else { hardware::SAVE_REPORT });
                         break;
                     }
                     if clicked
@@ -468,6 +482,8 @@ fn main() -> u32 {
                             app.save.pressed,
                             app.extended.hover,
                             app.extended.pressed,
+                            app.usb.hover,
+                            app.usb.pressed,
                         )
                     {
                         break;

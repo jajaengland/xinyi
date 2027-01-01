@@ -1,4 +1,4 @@
-use crate::hardware_model::{Device, Snapshot};
+use crate::hardware_model::{CHECK_SATA, CHECK_USB, Device, SAVE_REPORT, Snapshot};
 use crate::pci::read;
 
 static mut INVENTORY: Snapshot = Snapshot::new();
@@ -66,6 +66,12 @@ pub fn sata_devices() -> impl Iterator<Item = (Device, usize)> {
         })
 }
 
+pub(crate) fn xhci_devices() -> impl Iterator<Item = Device> {
+    let inventory = unsafe { &*core::ptr::addr_of!(INVENTORY) };
+    inventory.devices[..inventory.count as usize].iter().copied()
+        .filter(|device| (device.class, device.subclass, device.interface) == (0x0c, 0x03, 0x30))
+}
+
 // AHCI 1.3.1: read the already-enabled ABAR only. Do not change PCI
 // command bits, reset the HBA, wake links, or submit ATA commands.
 pub(crate) fn ahci_base(entry: Device) -> Option<u32> {
@@ -104,6 +110,7 @@ pub(crate) fn ahci_base(entry: Device) -> Option<u32> {
 fn ahci_ports(entry: &mut Device) {
     entry.ahci = 1;
     let Some(base) = ahci_base(*entry) else {
+        crate::debug::write_fmt(format_args!("AHCI controller MMIO unavailable: cmd={:04x}, BAR={:08x}\n", read(entry.bus, entry.slot, entry.function, 4) as u16, read(entry.bus, entry.slot, entry.function, 0x24)));
         return;
     };
     let register = |offset: u32| unsafe { core::ptr::read_volatile((base + offset) as *const u32) };
@@ -132,7 +139,7 @@ pub fn query(cs: u32, op: u32, pointer: u32, size: u32) -> u32 {
     if crate::usermode::active_image(cs).is_none() {
         return u32::MAX;
     }
-    if matches!(op, 1 | 2) {
+    if matches!(op, SAVE_REPORT | CHECK_SATA | CHECK_USB) {
         if size != 0 {
             return (-22i32) as u32;
         }
@@ -145,7 +152,7 @@ pub fn query(cs: u32, op: u32, pointer: u32, size: u32) -> u32 {
         unsafe {
             core::arch::asm!("sti", options(nostack));
         }
-        let result = save_report(op == 2);
+        let result = save_report(op);
         unsafe {
             core::arch::asm!("cli", options(nostack));
         }
@@ -176,6 +183,8 @@ fn snapshot() -> Snapshot {
     }
     snapshot.storage = if !crate::diskfs::is_mounted() {
         0
+    } else if crate::diskfs::live_boot() {
+        4
     } else if crate::diskfs::boot_selected() {
         1
     } else if crate::diskfs::sata_selected() {
@@ -189,25 +198,29 @@ fn snapshot() -> Snapshot {
 }
 
 const REPORT_LIMIT: usize = 12288;
+const TRUNCATED_USB: &[u8] = b"\nUSB diagnostic output truncated.\n";
 struct Report {
     bytes: [u8; REPORT_LIMIT],
     len: usize,
     safe_to_save: bool,
+    limit: usize,
+    full: bool,
 }
 
 impl core::fmt::Write for Report {
     fn write_str(&mut self, text: &str) -> core::fmt::Result {
         let end = self.len + text.len();
-        self.bytes
-            .get_mut(self.len..end)
-            .ok_or(core::fmt::Error)?
-            .copy_from_slice(text.as_bytes());
+        if self.full || end > self.limit {
+            self.full = true;
+            return Err(core::fmt::Error);
+        }
+        self.bytes[self.len..end].copy_from_slice(text.as_bytes());
         self.len = end;
         Ok(())
     }
 }
 
-fn report_text(report: &mut Report, extended: bool) -> core::fmt::Result {
+fn report_text(report: &mut Report, mode: u32) -> core::fmt::Result {
     use core::{arch::x86::__cpuid, fmt::Write};
     let s = snapshot();
     writeln!(report, "Xinyi hardware report v1")?;
@@ -279,6 +292,7 @@ fn report_text(report: &mut Report, extended: bool) -> core::fmt::Result {
             1 => "BIOS boot drive mounted",
             2 => "Native IDE volume mounted",
             3 => "Native AHCI volume mounted",
+            4 => "Live RAM volume mounted (temporary)",
             _ => "No mounted volume",
         }
     )?;
@@ -391,7 +405,7 @@ fn report_text(report: &mut Report, extended: bool) -> core::fmt::Result {
             )?;
         }
     }
-    if extended {
+    if mode == CHECK_SATA {
         writeln!(
             report,
             "\nSATA diagnostic (IDENTIFY, boot sector, and read comparison):"
@@ -455,10 +469,20 @@ fn report_text(report: &mut Report, extended: bool) -> core::fmt::Result {
             writeln!(report, "Additional SATA ports were not tested.")?;
         }
     }
+    if mode == CHECK_USB {
+        writeln!(report, "\nUSB diagnostic (xHCI):")?;
+        report.limit -= TRUNCATED_USB.len();
+        crate::xhci::write_probe_report(report);
+        if report.full {
+            let end = report.len + TRUNCATED_USB.len();
+            report.bytes[report.len..end].copy_from_slice(TRUNCATED_USB);
+            report.len = end;
+        }
+    }
     Ok(())
 }
 
-fn save_report(extended: bool) -> crate::fat16::Result<u32> {
+fn save_report(mode: u32) -> crate::fat16::Result<u32> {
     use crate::fat16::Error;
     if !crate::diskfs::is_mounted() {
         return Err(Error::InvalidVolume);
@@ -467,8 +491,10 @@ fn save_report(extended: bool) -> crate::fat16::Result<u32> {
         bytes: [0; REPORT_LIMIT],
         len: 0,
         safe_to_save: true,
+        limit: REPORT_LIMIT,
+        full: false,
     };
-    report_text(&mut report, extended).map_err(|_| Error::ProgramTooLarge)?;
+    report_text(&mut report, mode).map_err(|_| Error::ProgramTooLarge)?;
     if !report.safe_to_save {
         return Err(Error::Io);
     }
