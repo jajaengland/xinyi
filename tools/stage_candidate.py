@@ -31,6 +31,11 @@ def main():
             data = source.read_bytes()
             if data[510:512] != b"\x55\xaa":
                 parser.error(f"Missing boot signature in {source}")
+            normalized = data.lower().replace(b"\\", b"/")
+            for folder in (ROOT, Path.home()):
+                prefix = folder.as_posix().encode().lower().rstrip(b"/")
+                if prefix and prefix + b"/" in normalized:
+                    parser.error(f"Local build path in {source}. Rebuild with path remapping.")
             dest.write_bytes(data)
             hashes.append(f"{hashlib.sha256(data).hexdigest()}  {dest.name}\n")
             return dest
