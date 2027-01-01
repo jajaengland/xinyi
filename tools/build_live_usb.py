@@ -3,10 +3,13 @@ import argparse
 import hashlib
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tempfile
 import time
 
 from install_qemu import verify_payload
+from build_uefi_usb import build as build_uefi_usb
 from seed_apps import seed_apps
 from smoke import Guest, ROOT
 
@@ -16,6 +19,7 @@ def main():
     parser.add_argument("--kernel", type=Path, required=True)
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--combined", action="store_true", help="Build one BIOS/UEFI USB with both Live desktop and setup")
     args = parser.parse_args()
     if args.output.exists():
         parser.error("Output already exists")
@@ -34,8 +38,23 @@ def main():
         finally:
             guest.close()
         verify_payload(image, args.kernel)
-        seed_apps(image, args.package)
+        template = work / "installer.efi"
+        loader = work / "BOOTX64.EFI"
+
+        def build_loader(output, *options):
+            subprocess.run([sys.executable, str(ROOT / "tools/build_uefi_loader.py"),
+                            "--kernel", str(args.kernel), "--live-disk", str(image),
+                            "--output", str(output), *options], check=True)
+
+        if args.combined:
+            build_loader(template, "--installer-template")
+        seed_apps(image, args.package, live=True, boot_menu=args.combined,
+                  efi_loader=template if args.combined else None)
         before = image.read_bytes()
+        if args.combined:
+            build_loader(loader, "--connect-sata")
+            before = build_uefi_usb(loader.read_bytes(), bios_image=before)
+            image.write_bytes(before)
         internal = work / "internal.img"
         shutil.copyfile(image, internal)
         boot = [
@@ -47,10 +66,26 @@ def main():
             guest = Guest(qemu, None, work, disk=internal, extra_args=boot, boot_message=None)
             try:
                 deadline = time.monotonic() + 180
-                while "Desktop: ready" not in (work / "debug.log").read_text():
+                ready = "Boot media: startup menu ready" if args.combined else "Desktop: ready"
+                while ready not in (work / "debug.log").read_text():
                     if time.monotonic() >= deadline:
                         raise AssertionError((work / "debug.log").read_text()[-2000:])
                     time.sleep(.2)
+                if args.combined:
+                    assert "Setup: drive selection ready" not in (work / "debug.log").read_text()
+                    if first_boot:
+                        guest.key("i")
+                        deadline = time.monotonic() + 25
+                        while "Setup: drive selection ready" not in (work / "debug.log").read_text():
+                            assert time.monotonic() < deadline, (work / "debug.log").read_text()[-2000:]
+                            time.sleep(.1)
+                        guest.key("esc")
+                        time.sleep(.5)
+                    guest.key("d")
+                    deadline = time.monotonic() + 25
+                    while "Desktop: ready" not in (work / "debug.log").read_text():
+                        assert time.monotonic() < deadline, (work / "debug.log").read_text()[-2000:]
+                        time.sleep(.1)
                 assert "Live: RAM volume ready" in (work / "debug.log").read_text()
                 guest.key("esc")
                 guest.wait_for("xinyi:/", timeout=15)

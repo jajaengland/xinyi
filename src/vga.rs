@@ -5,6 +5,71 @@ use core::ptr::{read_volatile, write_volatile};
 
 const VGA_BUFFER: *mut u8 = 0xB8000 as *mut u8;
 
+static mut EFI_CELLS: [u8; WIDTH * HEIGHT * 2] = [0; WIDTH * HEIGHT * 2];
+
+fn buffer() -> *mut u8 {
+    if crate::multiboot::efi_handoff().is_some() {
+        core::ptr::addr_of_mut!(EFI_CELLS).cast()
+    } else { VGA_BUFFER }
+}
+
+// Cache the last rendered character, attribute, and cursor state per cell.
+static mut EFI_DRAWN: [u32; WIDTH * HEIGHT] = [u32::MAX; WIDTH * HEIGHT];
+static mut EFI_REPAINT: bool = true;
+
+pub(crate) fn repaint() {
+    unsafe { EFI_REPAINT = true; }
+    refresh();
+}
+
+fn refresh() {
+    if crate::graphics::active() { return; }
+    let Some([_, _, base, width, height, pitch, rgb]) = crate::multiboot::efi_handoff() else { return; };
+    let (width, height, pitch) = (width as usize, height as usize, pitch as usize);
+    if width < 640 || height < 400 { return; }
+    let x = (width - 640) / 2;
+    let y = (height - 400) / 2;
+    let writer = unsafe { &*core::ptr::addr_of!(WRITER) };
+    let visible = unsafe { CURSOR_VISIBLE };
+    let drawn = unsafe { &mut *core::ptr::addr_of_mut!(EFI_DRAWN) };
+    let full = unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(EFI_REPAINT), false) };
+    if full {
+        for row in 0..height {
+            for col in 0..width {
+                unsafe { write_volatile((base as usize + row*pitch + col*4) as *mut u32, 0); }
+            }
+        }
+    }
+    let mut palette = [0,0x0000aa,0x00aa00,0x00aaaa,0xaa0000,0xaa00aa,0xaa5500,0xaaaaaa,
+                       0x555555,0x5555ff,0x55ff55,0x55ffff,0xff5555,0xff55ff,0xffff55,0xffffff];
+    if rgb == 0 {
+        for color in &mut palette {
+            *color = (*color & 0xff00) | ((*color & 255) << 16) | ((*color >> 16) & 255);
+        }
+    }
+    let cells = core::ptr::addr_of!(EFI_CELLS).cast::<u8>();
+    for (index, previous) in drawn.iter_mut().enumerate() {
+        let (col, row) = (index % WIDTH, index / WIDTH);
+        let ch = unsafe { cells.add(index * 2).read() };
+        let attr = unsafe { cells.add(index * 2 + 1).read() };
+        let cursor = visible && writer.row == row && writer.column == col;
+        let state = u32::from(ch) | (u32::from(attr) << 8) | (u32::from(cursor) << 16);
+        if !full && *previous == state { continue; }
+        *previous = state;
+        let fg = palette[(attr & 15) as usize];
+        let bg = palette[((attr >> 4) & 7) as usize];
+        let left = x + col * 8;
+        let top = y + row * 16;
+        for dy in 0..16 {
+            let mask = if cursor && dy >= 14 { 255 } else { crate::ui_font::FONT[ch as usize * 16 + dy] };
+            let dest = (base as usize + (top+dy)*pitch + left*4) as *mut u32;
+            for dx in 0..8 {
+                unsafe { write_volatile(dest.add(dx), if mask & (0x80 >> dx) != 0 { fg } else { bg }); }
+            }
+        }
+    }
+}
+
 const VGA_CONTROL: u16 = 0x3D4;
 const VGA_DATA: u16 = 0x3D5;
 
@@ -31,6 +96,7 @@ impl Writer {
     }
 
     fn update_cursor(&self) {
+        if crate::multiboot::efi_handoff().is_some() { return; }
         let position = (self.row * WIDTH + self.column) as u16;
 
         unsafe {
@@ -72,8 +138,8 @@ impl Writer {
         let offset = (row * WIDTH + column) * 2;
 
         unsafe {
-            write_volatile(VGA_BUFFER.add(offset), character);
-            write_volatile(VGA_BUFFER.add(offset + 1), self.color);
+            write_volatile(buffer().add(offset), character);
+            write_volatile(buffer().add(offset + 1), self.color);
         }
     }
 
@@ -106,12 +172,12 @@ impl Writer {
 
                 unsafe {
                     let character =
-                        read_volatile(VGA_BUFFER.add(source));
+                        read_volatile(buffer().add(source));
                     let color =
-                        read_volatile(VGA_BUFFER.add(source + 1));
+                        read_volatile(buffer().add(source + 1));
 
-                    write_volatile(VGA_BUFFER.add(destination), character);
-                    write_volatile(VGA_BUFFER.add(destination + 1), color);
+                    write_volatile(buffer().add(destination), character);
+                    write_volatile(buffer().add(destination + 1), color);
                 }
             }
         }
@@ -199,6 +265,11 @@ pub fn cursor_visible() -> bool {if let Some(c)=crate::pty::console() {return c.
 pub fn set_cursor_visible(visible: bool) {
     if let Some(c)=crate::pty::console() {c.visible=visible;c.touch();return;}
     unsafe {
+        if crate::multiboot::efi_handoff().is_some() {
+            CURSOR_VISIBLE = visible;
+            refresh();
+            return;
+        }
         core::arch::asm!("out dx, al", in("dx") VGA_CONTROL, in("al") 0x0au8, options(nomem, nostack, preserves_flags));
         let mut value: u8;
         core::arch::asm!("in al, dx", in("dx") VGA_DATA, out("al") value, options(nomem, nostack, preserves_flags));
@@ -214,6 +285,7 @@ pub fn clear_screen() {
         let writer = core::ptr::addr_of_mut!(WRITER);
         (*writer).clear_screen();
     }
+    refresh();
 }
 
 pub fn set_color(color: u8) {
@@ -238,10 +310,11 @@ pub fn draw_text(column: usize, row: usize, color: u8, bytes: &[u8]) {
         let offset = (row * WIDTH + column + index) * 2;
         let character = if byte < 32 || byte == 127 { b' ' } else { byte };
         unsafe {
-            write_volatile(VGA_BUFFER.add(offset), character);
-            write_volatile(VGA_BUFFER.add(offset + 1), color);
+            write_volatile(buffer().add(offset), character);
+            write_volatile(buffer().add(offset + 1), color);
         }
     }
+    refresh();
 }
 
 pub fn backspace() {
@@ -250,6 +323,7 @@ pub fn backspace() {
         let writer = core::ptr::addr_of_mut!(WRITER);
         (*writer).backspace();
     }
+    refresh();
 }
 
 // Move the hardware cursor without erasing or rewriting text.
@@ -259,6 +333,7 @@ pub fn move_cursor(column: usize, row: usize) {
         let writer = core::ptr::addr_of_mut!(WRITER);
         (*writer).move_cursor(column, row);
     }
+    refresh();
 }
 
 pub fn cursor_position() -> (usize, usize) {
@@ -275,6 +350,7 @@ pub fn _print(arguments: fmt::Arguments) {
         let writer = core::ptr::addr_of_mut!(WRITER);
         let _ = (*writer).write_fmt(arguments);
     }
+    refresh();
 }
 pub fn write_bytes(bytes: &[u8]) {
     if crate::pty::current().is_some() {crate::pty::write(bytes);return;}
@@ -282,6 +358,7 @@ pub fn write_bytes(bytes: &[u8]) {
     for &byte in bytes {
         unsafe { (*writer).write_byte(byte); }
     }
+    refresh();
 }
 /// Number of times the VGA text buffer has scrolled since startup or clear.
 pub fn scroll_count() -> usize {

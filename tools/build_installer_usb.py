@@ -12,6 +12,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--efi-loader", type=Path)
     args = parser.parse_args()
     if args.output.exists():
         parser.error("Output already exists")
@@ -21,7 +22,7 @@ def main():
         image = Path(directory) / "installer.img"
         shutil.copyfile(release / "xinyi.img", image)
         verify_payload(image, release / "rust-os")
-        seed_apps(image, release, installer=True)
+        seed_apps(image, release, installer=True,efi_loader=args.efi_loader)
         with image.open("rb") as source, args.output.open("xb") as destination:
             shutil.copyfileobj(source, destination)
     print(args.output.resolve())

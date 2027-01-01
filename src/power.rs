@@ -61,6 +61,14 @@ unsafe fn table(address: u32, signature: &[u8]) -> Option<&'static [u8]> {
     checksum(bytes).then_some(bytes)
 }
 fn root_pointer() -> Option<&'static [u8]> {
+    if crate::multiboot::efi_handoff().is_some() {
+        let address = crate::multiboot::info_address()? as usize + 128;
+        let bytes = unsafe { core::slice::from_raw_parts(address as *const u8, 36) };
+        if &bytes[..8] != b"RSD PTR " || !checksum(&bytes[..20]) { return None; }
+        return if bytes[15] >= 2 && u32le(bytes, 20) == Some(36) && checksum(bytes) {
+            Some(bytes)
+        } else { Some(&bytes[..20]) };
+    }
     unsafe {
         let ebda = usize::from(core::ptr::read_volatile(0x40e as *const u16)) * 16;
         for (start, end) in [(ebda, ebda.saturating_add(1024)), (0xe0000, 0x100000)] {

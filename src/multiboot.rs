@@ -80,6 +80,28 @@ pub fn info_address() -> Option<u32> {
     }
 }
 
+pub(crate) fn efi_handoff() -> Option<[u32; 7]> {
+    if INFO_FLAGS.load(Ordering::Relaxed) & (1 << 31) == 0 { return None; }
+    let info = info_address()?;
+    if unsafe { read_u32(info, 64) } != 0x31494645 { return None; }
+    Some(core::array::from_fn(|i| unsafe { read_u32(info, 68 + i as u32 * 4) }))
+}
+
+pub(crate) fn efi_data_partition() -> Option<[u8; 16]> {
+    let [disk, bytes, ..] = efi_handoff()?;
+    if disk != 0 || bytes != 0 { return None; }
+    let address = info_address()?.checked_add(168)?;
+    let id = unsafe { core::ptr::read_unaligned(address as *const [u8; 16]) };
+    (id != [0; 16]).then_some(id)
+}
+
+pub(crate) fn efi_display_modes() -> u8 {
+    if efi_handoff().is_none() { return 0; }
+    let Some(address)=info_address() else { return 0; };
+    let modes=unsafe { read_u32(address,184) };
+    if modes & !31 == 0x58444d00 { modes as u8 & 31 } else { 0 }
+}
+
 pub fn disk_target() -> Option<crate::disk_target::Target> {
     // Our BIOS loader places the validated header extension after the standard info.
     if INFO_ADDR.load(Ordering::Relaxed) != 0x4000 {
