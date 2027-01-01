@@ -1,4 +1,4 @@
-"""Run the Legacy foundation checks without publishing or updating a release."""
+"""Run the Xinyi foundation checks without publishing or updating a release."""
 import argparse
 import os
 from pathlib import Path

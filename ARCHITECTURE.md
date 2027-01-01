@@ -1,6 +1,28 @@
 # Architecture
 
-Xinyi is a freestanding 32-bit x86 kernel written in Rust and NASM. It has no standard library or general kernel heap. Protected applications can use a bounded private heap.
+## Maintaining both architectures
+
+Xinyi targets both i686 and x86-64 long term. Share portable services where possible and isolate CPU-specific boot, paging, interrupt and context-switch code. Use explicit field widths for persistent data so files can move between builds. Keep native pointers local to each build.
+
+## Native x64 preview
+
+The native build combines the EFI entry point in `boot/uefi/x64.rs` and the early kernel in `src/x64/kernel.rs` in one resident PE image. Both architectures share GOP setup in `boot/uefi/firmware.rs`, display modes, bitmap font and debug output. The desktop loader still uses `transition.asm` to enter protected mode. The native path stays in long mode and switches to a private 64 KiB stack after ExitBootServices. The final firmware memory map is retained with its descriptor stride. The memory command counts conventional pages only.
+
+The early allocator takes permanent 4 KiB frames from conventional memory between 1 MiB and 64 GiB, highest addresses first. Page tables and the backing frames for a fixed 1 MiB heap remain reserved. The runtime frame pool tracks returned frames in a bitmap and checks the firmware map and bootstrap boundary before accepting a release. Callers must retire any outstanding references and clear reused memory before exposing it to another owner.
+
+The kernel installs a four-level supervisor identity map with 2 MiB pages split around the image, null page and stack guard. It enables NX and supervisor write protection. PE section flags determine the image permissions. Code is read-only and executable. Data and the stack are non-executable. The heap occupies a separate guarded virtual range at 128 GiB, backed by 256 frames. Rust allocations use a first-fit bitmap in 16-byte units. Interrupt handlers must avoid allocation. The framebuffer must fit below 4 GiB.
+
+The kernel loads a GDT and IDT and verifies return from a breakpoint. Fatal exceptions log diagnostics and halt. The TSS supplies separate 16 KiB emergency stacks for page faults and double faults. During startup a temporary page fault handler verifies a supervisor read of the stack guard and records the stack pointer. The kernel restores the fatal handler before enabling interrupts. The legacy PIC delivers PIT timer interrupts at about 100 Hz. IRQ1 drains PS/2 keyboard bytes into the same scancode queue used by i686. The console decodes keys outside the handler and sleeps when the queue is empty. The console dispatches kernel tasks while waiting for input.
+
+The x64 scheduler supports four tasks on a single CPU. Each gets a 64 KiB non-executable stack with unmapped guard pages, backed by 16 frames. One round runs each ready task once. A running task can yield, sleep for a number of PIT ticks or return. IRQ0 ends its time slice at the next timer tick. The assembly switch saves the SysV callee-saved registers and x87/SSE state. After a task returns, the dispatcher unmaps its stack, invalidates the translations and releases its frames. Startup checks the task guard, slot limit, round-robin order, local variables and floating-point control state across 128 yields.
+
+All tasks share the kernel address space. When a task is running, IRQ0 acknowledges the PIC and saves the interrupted volatile registers before switching back to the dispatcher. The interrupted task later resumes through the IRQ return path. A zero dispatcher stack pointer indicates that the console or dispatcher owns the CPU and the tick only advances time. Stack switches and heap metadata operations mask interrupts and restore the previous interrupt state. A kernel task that disables interrupts indefinitely can still stall the system. The x64 build has no user ABI or storage driver yet. The remaining sections describe i686.
+
+## i686 desktop
+
+The kernel entry point in `src/main.rs` handles boot and panic reporting. The physical console and PTYs use `src/shell.rs` for input and `src/shell_commands.rs` for dispatch, diagnostics and scripts. The [i686 syscall inventory](sdk/SYSCALLS.md) records the application boundary. Scheduled file operations share routing and execution checks in `src/deferred_io.rs`.
+
+The desktop build uses a freestanding 32-bit x86 kernel written in Rust and NASM. It has no standard library or general kernel heap. Protected applications can use a bounded private heap.
 
 ## Build and boot
 
@@ -45,7 +67,13 @@ Classic non-PAE paging has no NX bit: code is protected from writes, but writabl
 
 ## Processes, terminals and input
 
-`multitask.rs` manages eight job slots: up to four root application windows and their attached text children. Jobs retain arguments, cwd, private CR3, stacks, CPU context and x87/MMX state. PIT interrupts preempt user code; sleep, yield and input waits return to the dispatcher. Desktop file calls queue into a serialized worker; other kernel calls run to completion. SSE/AVX and user threads are unsupported.
+`multitask.rs` manages twelve job slots, including up to eight root application windows and their attached text children. Jobs retain arguments, cwd, private CR3, stacks, CPU context and x87/MMX state. PIT interrupts preempt user code; sleep, yield and input waits return to the dispatcher. Desktop file calls queue into a serialized worker; other kernel calls run to completion. SSE/AVX and user threads are unsupported.
+
+The bundled Monitor runs in user mode in a normal desktop window. The trusted desktop service (syscall 109) returns a fixed-size [snapshot](src/monitor_protocol.rs) or requests termination of another PID. The kernel keeps 60 samples even when Monitor is closed. The app computes the idle baseline from the latest ten quiet samples within this history.
+
+The dispatcher samples the single CPU about once a second. The dispatcher subtracts idle waits from elapsed time and attributes user quanta and filesystem worker slices to the running job. It uses the timestamp counter where available and falls back to timer ticks. The estimates include synchronous waits inside measured slices. Per-job I/O counts successful logical 512-byte sectors in those worker slices, including cache hits. The loader and independent kernel I/O are excluded. Monitor adds owned window surfaces to the private memory reported by `ps`. Total RAM counts usable physical pages before kernel reservations, minus free frames.
+
+While a recent snapshot request is active, the dispatcher reads up to 8 KiB of the active FAT per pump outside rendering and IRQs. It skips busy worker periods and resets on volume changes. Used space counts nonzero entries in the data-cluster range of the primary FAT, including unavailable clusters. This is an incremental estimate during writes.
 
 A windowless desktop app's first console request opens Terminal and attaches the existing process to its PTY. Graphical children launched from Terminal detach into a free root slot. The physical console retains a synchronous launch path through `task.rs`/`window_api.rs`. Legacy `spawn`/`kill` task records are separate from desktop jobs.
 
@@ -90,7 +118,7 @@ BIOS transfers repeatedly reset the PIT.
 
 ## Desktop and rendering
 
-`desktop_shell.rs` models Apps/taskbar input. `app_catalog.rs` discovers up to 64 application bundles or legacy loose `.BIN`/`.ELF` files in `/APPS`. `multi_window.rs` owns four RGB32 surfaces, event queues, z-order, focus/capture and damage. `app_window_ui.rs` models dragging, chrome buttons and resize proposals.
+`desktop_shell.rs` models Apps/taskbar input. `app_catalog.rs` discovers up to 64 application bundles or legacy loose `.BIN`/`.ELF` files in `/APPS`. `multi_window.rs` owns up to eight RGB32 surfaces, event queues, z-order, focus/capture and damage. A workspace switch parks visible windows without changing their minimized state. The optional pointer focus policy shares the topmost visible window lookup with click and scroll handling. It changes keyboard focus without raising the window, and it ignores drag capture and shell overlays. The panel and its hit tests share one layout. With five or more windows it uses two rows when the available space is below 704 logical pixels. `app_window_ui.rs` models dragging, chrome buttons and resize proposals.
 
 Root task slots compact in their existing order when a process exits. Remaining task buttons shift left without moving their windows or changing PIDs; new roots append at the right. Captured taskbar clicks are canceled if the button mapping changes.
 

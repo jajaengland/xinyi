@@ -28,6 +28,8 @@ Physical-console `run` is synchronous. Desktop launches are scheduled; text apps
 
 ## Syscalls
 
+See the [numbered syscall inventory](SYSCALLS.md) for register layouts, access gates and errors. Run `python tools/test_host.py --suite abi` to check the published policy and wire layouts.
+
 The experimental ABI uses `int 0x80`: EAX = number, EBX/ECX/EDX = arguments, EAX = result; other general registers and flags are preserved on returning calls.
 
 | Number | Call | Result |
@@ -111,16 +113,16 @@ PTY handles belong to their creator. All calls require an active user image and 
 | 74 | EBX session, ECX key/modifier event, EDX 0. |
 | 75 | EBX session, ECX readable paste pointer, EDX byte length <=1024. Rejects oversized paste atomically. |
 | 76 | EBX session, ECX anchor, EDX endpoint, both 0..`viewport_rows*80` cell offsets. Freezes the selected view. |
-| 77 | EBX session, ECX 0 copy selection / 1 clear selection, EDX 0. Copy uses the shared clipboard. |
-| 78 | EBX readable path, ECX path length low16 / entry offset high16, EDX writable 776-byte `directory::Listing`. |
-| 79 | EBX readable path, ECX path length, EDX 0; changes only the caller’s directory. |
+| 77 | EBX session, ECX 0 copy selection / 1 clear selection / 2 query whether text is selected, EDX 0. Copy uses the shared clipboard. |
+| 78 | EBX readable path, ECX path length in bits 0..14, hide synthetic volume folder in bit 15, and entry offset high16, EDX writable 776-byte `directory::Listing`. EBX and ECX zero list mounted-volume shortcuts via `directory::list_volumes`. In those listings, flags bits 8-15 carry the assigned ASCII drive letter. Use `Entry::drive_letter` to read it. |
+| 79 | EBX readable path, ECX path length (1..107 including a drive prefix), EDX 0; changes only the caller’s directory. |
 | 80 | EBX readable path, ECX path length, EDX 0 create folder / 1 delete file / 2 remove empty folder. |
 
 Directory paths are 1..105 printable ASCII bytes and retain FAT 8.3/depth rules. Listings contain up to 32 initialized entries plus returned count and total, excluding `.` and `..`. Each entry is 24 bytes: `[u8;12]` name, u32 name length, u32 file size, u32 directory flag (bit0). Files adjusts its visible row count to the client height. Errors include -14 invalid buffer, -17 exists, -20 not directory, -21 not file and -39 directory not empty. `directory_check` exercises paging, invalid ranges, create/delete and failure preservation.
 
 ## Desktop lifecycle and current limits
 
-The desktop supports four root application windows and up to four attached text children in eight internal job slots. A text app launched from Apps receives a Terminal at its first console request; its existing process is attached rather than reloaded. A missing Terminal or failed allocation/open stops the waiting child cleanly. Applications need no executable-name registry or GUI/text classification.
+The desktop supports up to eight root application windows and eight PTY sessions. Root applications and text children share twelve job slots. A text app launched from Apps receives a Terminal at its first console request; its existing process is attached rather than reloaded. A missing Terminal or failed allocation/open stops the waiting child cleanly. Applications need no executable-name registry or GUI/text classification.
 
 Desktop title bars provide minimize and close, with maximize/restore for resizable apps. Minimize keeps the process, surface, pending document and scheduler state alive; another visible window takes input focus. Hidden apps continue executing and drawing into their retained surfaces. Clicking the taskbar restores and brings the window fully into view. Moving partly beyond screen edges does not change client coordinates or buffer sizes: the kernel clips the final surface copy. The bottom taskbar remains accessible. The synchronous foreground API has no taskbar minimize control.
 

@@ -61,12 +61,29 @@ Source inspection also identified a foreground rendering limit: the u32 dirty-ro
 
 Integration testing with 17 app candidates exposed an obsolete 16-candidate limit in SDK file associations. That limit now matches the 64-app launcher, with a separate 256-entry root scan bound. The image integration test retains the extra app so this case remains covered.
 
+## Legacy foundation review
+
+The [syscall inventory](sdk/SYSCALLS.md) covers all 62 assigned numbers, including retired call 69. This is a source review of the current service boundaries. Automated tests check selected invariants, not every implementation branch.
+
+| Calls | Reviewed boundary and evidence |
+| --- | --- |
+| 1, 4, 20, 50-56, 59, 66, 87, 95 | The interrupt handler applies the profile gate before scheduling. Console spans are bounded by the 80-column row. Cell count is bounded before conversion to bytes. Arguments use a writable destination. The active address space must match CR3. ELF range checks use checked end arithmetic, segment write flags and the live heap break. See user_buffer, elf, permission and smoke checks. |
+| 57-58, 69-71, 78-82, 88-94, 101-102 | Files, directory, launch and install handlers copy bounded paths. Range calls check offset plus length, read into writable memory and copy write inputs into scratch before enabling interrupts. 88-90 now share FileRequest with the SDK. Launch-on-volume and app actions check the supplied epoch. The worker independently checks the submission epoch. See storage, abi and queued I/O checks. |
+| 60-65, 85-86, 104-105 | Foreground and scheduled windows check caller ownership. Event output needs 20 writable bytes. Draw arrays and nested text have separate range checks. Pixel copies use validated dimensions and owned scratch. Message text is copied before display. See window, window_queue and ABI layouts. |
+| 67-68, 72-77, 83, 103 | Text and file clipboards distinguish read and write directions. PTY lookup binds the session ID to its owner and paste copies at most 1024 bytes. Drag delivery binds the payload to a selected owner and token. Closing a source or target cancels the drag. See permission and desktop checks. |
+| 84, 106-108 | Read operations are distinct from settings changes and hardware reports. Theme, wallpaper and hardware outputs validate fixed lengths. Mutations require Trusted. Hardware reports and display saves check the volume epoch. See abi, display and wallpaper checks. |
+| 96-100 | PCM writes bound the frame count before converting to bytes. The device checks PID and handle. Process teardown closes the owner's audio. Global volume changes require Trusted. Media may play system sounds. See permission, abi and sound checks. |
+
+The PIT preemption hook in multitask.rs accepts interrupted ring-3 execution. A kernel disk operation yields explicitly, between completed device operations. The scheduler installs the owner's program, address space, directory and PTY for each step. A queued owner may be removed before dispatch. Killing the active owner is deferred until the worker returns. Both normal and forced cleanup release windows, PTYs and audio. These assumptions apply to the present single-CPU scheduler.
+
+The new deferred_io module uses the same routing rule at submission and execution. Execution checks the owner profile, route and epoch in that order before dispatch. The ABI suite exercises all four profiles, all documented calls and operation classes, stale epochs and unsupported routes. It checks the SDK's published gate column against Profile::allows and checks field offsets separately from sizes. This verifies functional contracts without claiming publisher authenticity or complete isolation.
+
 ## Remaining review work
 
 The later launcher/update work exposed a supervisor-stack overflow when expanding the catalogue to 64 entries. Temporary catalogue construction in refresh, shell listing and app installation now uses owned kernel pages. The guard was retained; local QEMU coverage boots and navigates a 55+ app catalogue, exercises foreground and worker update paths, and checks frame balance. This is a regression found during the new feature work, not evidence of an earlier exploit. Versioned updates refuse capability expansion, bind their retained backup to an explicit app ID record, and validate rollback images before unpublishing the current app. Ordered filesystem renames still do not provide a power-loss-atomic transaction.
 
-- Enumerate all syscall handlers and pointer/length fields, including nested graphical requests, audio, PTYs, drag delivery and app installation; record coverage individually.
+- Extend runtime coverage for nested graphical requests, PTY and audio owner changes, drag delivery and interrupted app installation.
 - Exercise worker cancellation/owner termination while other processes run, including faults and queued-but-not-started requests. Recheck interrupt/preemption assumptions and resource cleanup across all exit paths.
 - Extend restricted-profile and cross-process handle/ownership checks, including newly added calls. Default/trusted launches and manifests are policy choices, not executable authentication or a download sandbox.
 - Review parsers and filesystem failure paths separately. The current 32-bit paging setup lacks execute-disable protection for user data/stack pages; writable/executable ELF segment rejection does not supply hardware NX.
-- Keep ABI/layout inventory and compatibility tests as the next distinct foundation task.
+- Keep the SDK inventory and ABI tests in sync when adding calls or changing layouts.
