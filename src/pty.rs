@@ -55,7 +55,8 @@ impl Session {
     }
 }
 const _: () = assert!(core::mem::size_of::<Session>() <= 32768);
-static mut SLOTS: [Option<Slot>; 4] = [const { None }; 4];
+use crate::desktop_shell::TASKS;
+static mut SLOTS: [Option<Slot>; TASKS] = [const { None }; TASKS];
 static mut CURRENT: Option<u32> = None;
 static mut NEXT: u32 = 1;
 pub fn current() -> Option<u32> {
@@ -245,7 +246,7 @@ pub fn take_kill() -> Option<u32> {
 pub fn finish() {
     unsafe {
         CURRENT = None;
-        SLOTS = [const { None }; 4];
+        SLOTS = [const { None }; TASKS];
     }
 }
 fn command_needs_disk(line: &[u8]) -> bool {
@@ -255,7 +256,7 @@ fn command_needs_disk(line: &[u8]) -> bool {
         "clear" | "ps" | "kill" | "date" | "pwd")
 }
 pub fn service() {
-    let mut ids = [0; 4];
+    let mut ids = [0; TASKS];
     unsafe {
         for (i, slot) in (&*core::ptr::addr_of!(SLOTS)).iter().enumerate() {
             if let Some(slot) = slot {
@@ -279,7 +280,7 @@ pub fn service() {
             if unsafe { (*p).deferred.is_some() } {
                 if crate::disk_io::busy() { break; }
                 let (line, n) = unsafe { (*p).deferred.take().unwrap() };
-                crate::run_command(core::str::from_utf8(&line[..n]).unwrap_or(""));
+                crate::shell_commands::run_command(core::str::from_utf8(&line[..n]).unwrap_or(""));
                 if unsafe { (*p).pending || (*p).closed } { break; }
                 crate::println!();
                 shell.prompt();
@@ -297,7 +298,7 @@ pub fn service() {
                     crate::println!("Waiting for disk...");
                     break;
                 }
-                crate::run_command(core::str::from_utf8(&line[..n]).unwrap_or(""));
+                crate::shell_commands::run_command(core::str::from_utf8(&line[..n]).unwrap_or(""));
                 if unsafe { (*p).pending || (*p).closed } {
                     break;
                 }
@@ -521,8 +522,11 @@ pub fn syscall(cs: u32, number: u32, a: u32, b: u32, c: u32) -> u32 {
         }
         0
     } else if number == 77 {
-        if c != 0 || b > 1 {
+        if c != 0 || b > 2 {
             return (-22i32) as u32;
+        }
+        if b == 2 {
+            return u32::from(unsafe { (*p).selection }.is_some_and(|(start, end)| start < end));
         }
         if b == 1 {
             unsafe {

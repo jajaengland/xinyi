@@ -64,11 +64,9 @@ def main():
                 start = len(log())
                 guest.key('ctrl-esc')
                 guest.key('end')
-                guest.key('home')
-                for _ in range(names.index(name)):
-                    guest.key('down')
+                guest.select_app(names.index(name))
                 guest.key('ret')
-                pattern = r'Desktop: launch pid=(\d+) path=/APPS/' + name + r'\.(BIN|ELF)'
+                pattern = r'Desktop: launch pid=(\d+) path=/APPS/(?:[A-Z0-9_]+/)?' + name + r'\.(BIN|ELF)'
                 until(lambda: re.search(pattern, log()[start:]), 'Keyboard launch ' + name)
                 pid = int(re.search(pattern, log()[start:])[1])
                 until(lambda: f'Multiwindow: open pid={pid} ' in log(), 'Missing window ' + name)
@@ -122,11 +120,11 @@ def main():
                     time.sleep(.08)
 
             match = re.search(r'Multiwindow: open pid=' + str(pad) + r' .*pos=(\d+),(\d+)', log())
-            click(int(match[1]) + 614, int(match[2]) + 15)
+            click(int(match[1]) + 64, int(match[2]) + 15)
             until(lambda: re.search(r'Multiwindow: resized pid=' + str(pad) +
                                    r' .*client=792x512 .*maximized=true', log()), 'Maximize editor')
             changes = log().count(f'Multiwindow: resized pid={pad} ')
-            click(734, 15)
+            click(40, 15)
             until(lambda: f'Multiwindow: minimized pid={pad}' in log(), 'Minimize editor')
             switch(pad, reverse=True)
             assert f'Multiwindow: restored pid={pad} pos=0,0' in log(), 'Maximized placement lost'

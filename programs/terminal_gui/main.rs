@@ -153,7 +153,9 @@ fn main() -> u32 {
                             continue;
                         }
                     }
-                    if ctrl && shift && matches!(code, 67 | 99) {
+                    let copy = ctrl && (code == key::INSERT
+                        || matches!(code, 67 | 99) && (shift || pty::has_selection(session)));
+                    if copy {
                         if pty::copy(session) < 0 {
                             message = Some(
                                 xinyi::gui::report(1,b"Selection exceeds the 1024-byte clipboard. Escape dismisses."),
@@ -161,12 +163,16 @@ fn main() -> u32 {
                         }
                         continue;
                     }
-                    if ctrl && matches!(code, 86 | 118) {
+                    if (ctrl && matches!(code, 86 | 118)) || (shift && code == key::INSERT) {
                         let mut text = [0; 1024];
                         let n = xinyi::clipboard_get(&mut text);
-                        if n > 0 && pty::paste(session, &text[..n as usize]) < 0 {
-                            message =
-                                Some(gui::report(1,b"Paste does not fit the input buffer. Escape dismisses."));
+                        if n > 0 {
+                            if pty::paste(session, &text[..n as usize]) < 0 {
+                                message = Some(gui::report(1,b"Paste does not fit the input buffer. Escape dismisses."));
+                            } else {
+                                pty::clear_selection(session);
+                                scroll = 0;
+                            }
                         }
                         continue;
                     }

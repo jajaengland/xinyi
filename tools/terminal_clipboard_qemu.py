@@ -57,9 +57,9 @@ def main():
    move(x+40,y+40);until(lambda:int.from_bytes(memory(surface+32*w*4,4),'little')==0x153e8e,'Mouse selection was not highlighted');button(False);g.key('ctrl-c')
    second=launch('NOTEPAD');g.key('ctrl-v');g.type('!');g.key('ctrl-s');g.type('shared.txt\n');until(lambda:file('SHARED.TXT')==b'alpha!','Mouse-selected clipboard paste failed')
    g.key('ctrl-a');g.key('ctrl-x');g.key('ctrl-z');g.key('ctrl-s');until(lambda:file('SHARED.TXT')==b'alpha!','Cut/undo failed');g.key('ctrl-q');until(lambda:exited(second),'Close clipboard source')
-   terminal=launch('TERMINAL');command(terminal,'clear','xinyi:/>');g.type('echo ');g.key('ctrl-v');g.key('ret');until(lambda:any(row.strip()=='alpha!' for row in terminal_screen(terminal).splitlines()),'Terminal paste failed')
+   terminal=launch('TERMINAL');command(terminal,'clear','xinyi:/>');g.type('echo ');g.key('shift-insert');g.key('ret');until(lambda:any(row.strip()=='alpha!' for row in terminal_screen(terminal).splitlines()),'Terminal paste failed')
    # Copy the command output back into the first editor.
-   surface,w,h,x,y=window(terminal);row=next(i for i,row in enumerate(terminal_screen(terminal).splitlines()) if row.strip()=='alpha!');move(x,y+row*16+8);button(True);time.sleep(.15);move(x+6*8,y+row*16+8);time.sleep(.15);button(False);g.key('ctrl-shift-c');task(0);g.key('ctrl-end');g.type(' ');g.key('ctrl-v');g.key('ctrl-s');g.type('source.txt\n');until(lambda:file('SOURCE.TXT')==b'alpha beta\ngamma alpha!','Terminal-to-Notepad clipboard failed')
+   surface,w,h,x,y=window(terminal);row=next(i for i,row in enumerate(terminal_screen(terminal).splitlines()) if row.strip()=='alpha!');move(x,y+row*16+8);button(True);time.sleep(.15);move(x+6*8,y+row*16+8);time.sleep(.15);button(False);g.key('ctrl-c');task(0);g.key('ctrl-end');g.type(' ');g.key('ctrl-v');g.key('ctrl-s');g.type('source.txt\n');until(lambda:file('SOURCE.TXT')==b'alpha beta\ngamma alpha!','Terminal-to-Notepad clipboard failed')
    g.key('ctrl-home')
    for _ in range(5):g.key('shift-right')
    g.key('ctrl-x');g.key('ctrl-s');until(lambda:file('SOURCE.TXT')==b' beta\ngamma alpha!','Shift selection/cut failed');g.key('ctrl-z');g.key('ctrl-s');until(lambda:file('SOURCE.TXT')==b'alpha beta\ngamma alpha!','Selection undo failed')

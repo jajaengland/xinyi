@@ -23,6 +23,8 @@ static mut CAPS_LOCK_DOWN: bool = false;
 static mut EXTENDED: bool = false;
 static mut CTRL_DOWN: [bool; 2] = [false; 2];
 static mut ALT_DOWN: [bool; 2] = [false; 2];
+static mut SUPER_DOWN: [bool; 2] = [false; 2];
+static mut SUPER_USED: bool = false;
 static mut ARROWS_DOWN: [bool;4] = [false;4]; // Up, Down, Left, Right.
 
 // Consumer-side copy of the drop counter, used to notice ring-buffer
@@ -71,6 +73,7 @@ pub(crate) fn push_scancode(code: u8) {
 /// The controller is drained completely rather than reading a single byte.
 /// Its hardware queue is small, so leaving bytes behind while handling other
 /// interrupts can make it overflow and silently lose key releases.
+#[cfg(not(target_os = "uefi"))]
 pub fn handle_irq() {crate::ps2::drain();}
 
 /// Gets the next scancode collected by IRQ1.
@@ -115,6 +118,8 @@ fn resynchronize_after_drop() {
             EXTENDED = false;
             CTRL_DOWN = [false; 2];
             ALT_DOWN = [false; 2];
+            SUPER_DOWN = [false; 2];
+            SUPER_USED = false;
             ARROWS_DOWN = [false;4];
         }
     }
@@ -137,6 +142,24 @@ pub fn poll_key() -> Option<Key> {
 
         // Track both left and right modifiers, including their release bytes.
         let pressed = code & 0x80 == 0;
+        if pressed && SUPER_DOWN.into_iter().any(|held| held)
+            && !(extended && matches!(code, 0x5b | 0x5c))
+        {
+            let shortcut = match (SUPER_USED, extended, code) {
+                (false, false, 0x12) => Some(crate::key_codes::SUPER_FILES),
+                (false, false, 0x20) => Some(crate::key_codes::SUPER_DESKTOP),
+                (false, true, 0x48) => Some(0x10d),
+                (false, true, 0x50) => Some(0x10e),
+                (false, true, 0x4b) => Some(0x10f),
+                (false, true, 0x4d) => Some(0x110),
+                _ => None,
+            };
+            SUPER_USED = true;
+            // Allow modifier bookkeeping below even while Super is down.
+            if !matches!(code, 0x1d | 0x38 | 0x2a | 0x36) {
+                return shortcut.map(Key::Special);
+            }
+        }
         match code & 0x7f {
             0x1d => { CTRL_DOWN[extended as usize] = pressed; return None; }
             0x38 => { ALT_DOWN[extended as usize] = pressed; return None; }
@@ -144,6 +167,14 @@ pub fn poll_key() -> Option<Key> {
         }
 
         if extended {
+            if matches!(code & 0x7f, 0x5b | 0x5c) {
+                let key = (code & 0x7f) as usize - 0x5b;
+                let was_held = SUPER_DOWN.into_iter().any(|held| held);
+                if pressed && !was_held { SUPER_USED = false; }
+                SUPER_DOWN[key] = pressed;
+                let released = was_held && !SUPER_DOWN.into_iter().any(|held| held);
+                return (released && !SUPER_USED).then_some(Key::Special(crate::key_codes::SUPER_KEY));
+            }
             let arrow=match code&0x7f {0x48=>Some(0),0x50=>Some(1),0x4b=>Some(2),0x4d=>Some(3),_=>None};
             if let Some(index)=arrow {ARROWS_DOWN[index]=pressed;}
             // Ignore extended key-release events. The embedded Shift codes
@@ -164,6 +195,7 @@ pub fn poll_key() -> Option<Key> {
                 0x49 => Some(Key::Special(0x107)), // Page Up
                 0x51 => Some(Key::Special(0x108)), // Page Down
                 0x52 => Some(Key::Special(0x109)), // Insert
+                0x37 => Some(Key::Special(0x111)), // Print Screen
                 _ => None,
             };
         }

@@ -28,14 +28,14 @@ impl Shell {
         }
     }
     pub fn prompt(&mut self) {
-        crate::print_prompt();
+        crate::shell_commands::print_prompt();
         let (x, y) = vga::cursor_position();
         self.column = x;
         self.row = y;
         self.scroll = vga::scroll_count();
     }
     fn redraw(&mut self, old: usize) {
-        crate::redraw_input(
+        crate::shell_commands::redraw_input(
             &self.input,
             self.length,
             self.cursor,
@@ -76,7 +76,7 @@ impl Shell {
         }
         match code {
             10 => {
-                crate::sync_prompt_row(&mut self.row, &mut self.scroll);
+                crate::shell_commands::sync_prompt_row(&mut self.row, &mut self.scroll);
                 vga::move_cursor(
                     (self.column + self.length) % 80,
                     self.row + (self.column + self.length) / 80,
@@ -160,7 +160,7 @@ impl Shell {
             9 => {
                 if self.cursor == self.length {
                     let current = core::str::from_utf8(&self.input[..self.length]).unwrap_or("");
-                    let mut matches = crate::COMMANDS
+                    let mut matches = crate::shell_commands::COMMANDS
                         .iter()
                         .map(|c| c.0)
                         .filter(|c| c.starts_with(current));
@@ -197,7 +197,7 @@ impl Shell {
             crate::network::poll();
             if let Some(event) = keyboard::poll_event() {
                 if let Some((line, n)) = shell.key(event) {
-                    crate::run_command(core::str::from_utf8(&line[..n]).unwrap_or(""));
+                    crate::shell_commands::run_command(core::str::from_utf8(&line[..n]).unwrap_or(""));
                     crate::println!();
                     shell.prompt();
                 }

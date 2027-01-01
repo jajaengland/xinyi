@@ -50,6 +50,18 @@ pub fn normalize(input: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 impl Document {
+    pub fn find(&self, query: &[u8], start: usize, backward: bool) -> Option<usize> {
+        if query.is_empty() || query.len() > self.length { return None; }
+        let candidates = self.length - query.len() + 1;
+        let split = start.min(candidates);
+        let matches = |&index: &usize| self.data[index..index + query.len()].eq_ignore_ascii_case(query);
+        if backward {
+            (0..split).rev().chain((split..candidates).rev()).find(matches)
+        } else {
+            (split..candidates).chain(0..split).find(matches)
+        }
+    }
+
     pub fn new() -> Self {
         let mut d = Self {
             data: Vec::new(),
@@ -173,6 +185,45 @@ impl Document {
         } else if !back && self.cursor < self.length {
             self.replace(self.cursor, self.cursor + 1, b"");
         }
+    }
+    pub fn replace_all(&mut self, query: &[u8], replacement: &[u8]) -> Option<usize> {
+        if query.is_empty() || query.len() > self.length { return Some(0); }
+        // Advance past each original match so replacement text is never searched.
+        let matches = || {
+            let mut remaining = self.data.as_slice();
+            let mut offset = 0;
+            core::iter::from_fn(move || {
+                let next = remaining.windows(query.len())
+                    .position(|window| window.eq_ignore_ascii_case(query))?;
+                let start = offset + next;
+                offset = start + query.len();
+                remaining = &remaining[next + query.len()..];
+                Some(start)
+            })
+        };
+        let count = matches().count();
+        if count == 0 { return Some(0); }
+        let size = (self.length - count * query.len())
+            .checked_add(count.checked_mul(replacement.len())?)?;
+        if size > LIMIT { return None; }
+        let mut data = Vec::new();
+        data.try_reserve_exact(size).ok()?;
+        let mut end = 0;
+        let mut cursor = self.cursor;
+        for start in matches() {
+            data.extend_from_slice(&self.data[end..start]);
+            data.extend_from_slice(replacement);
+            cursor = data.len();
+            end = start + query.len();
+        }
+        data.extend_from_slice(&self.data[end..]);
+        if data != self.data {
+            if !self.checkpoint() { return None; }
+            self.data = data;
+            self.cursor = cursor;
+            self.index();
+        }
+        Some(count)
     }
     pub fn undo(&mut self) {
         if let Some(s) = self.undo.pop() {

@@ -11,11 +11,15 @@ use model::Document;
 use window::Draw;
 use xinyi::{
     file_dialog, gui, key,
-    widgets::{Button, Rect, Scrollbar},
+    widgets::{Button, Rect, Scrollbar, TextInput},
     window,
 };
 #[global_allocator]
 static ALLOCATOR: xinyi::heap::Allocator = xinyi::heap::Allocator::new();
+const TOOLBAR: [(i32, i32, &[u8]); 6] = [
+    (8, 72, b"Save"), (88, 72, b"Open"), (168, 72, b"New"),
+    (248, 88, b"Save as"), (344, 72, b"Quit"), (424, 72, b"Find"),
+];
 #[alloc_error_handler]
 fn oom(_: core::alloc::Layout) -> ! {
     xinyi::print("Notepad: out of memory.\n");
@@ -36,6 +40,12 @@ enum Mode {
     Overwrite,
 }
 struct Editor {
+    finding: bool,
+    replacing: bool,
+    replacement_focus: bool,
+    query: TextInput<64>,
+    replacement: TextInput<64>,
+    find_message: &'static [u8],
     dialog: Option<file_dialog::Dialog>,
     prompt_volume: u32,
     modal_buttons: [Button; 3],
@@ -85,6 +95,12 @@ impl Editor {
     }
     fn new() -> Self {
         Self {
+            finding: false,
+            replacing: false,
+            replacement_focus: false,
+            query: TextInput::new(),
+            replacement: TextInput::new(),
+            find_message: b"Enter finds next",
             dialog: None,
             prompt_volume: 0,
             modal_buttons: [
@@ -121,6 +137,83 @@ impl Editor {
         self.anchor
             .filter(|&a| a != self.doc.cursor)
             .map(|a| (a.min(self.doc.cursor), a.max(self.doc.cursor)))
+    }
+    fn begin_find(&mut self) {
+        self.begin_search(false);
+    }
+    fn begin_search(&mut self, replacing: bool) {
+        self.finding = true;
+        self.replacing = replacing;
+        self.replacement_focus = false;
+        self.selecting = false;
+        self.query.cursor = self.query.len;
+        self.query.anchor = Some(0);
+        self.find_message = self.search_hint();
+    }
+    fn search_hint(&self) -> &'static [u8] {
+        if self.replacement_focus { b"Enter one  Ctrl+Enter all" }
+        else if self.replacing { b"Enter finds  Tab to With" }
+        else { b"Enter finds next" }
+    }
+    fn replacement_fields(&self) -> (Rect, Rect) {
+        let y = self.height as i32 - 16;
+        let width = (self.width as i32 - 304) / 2;
+        (Rect::new(48, y, width, 16), Rect::new(120 + width, y, width, 16))
+    }
+    fn replace_match(&mut self) {
+        let query = &self.query.bytes[..self.query.len];
+        if query.is_empty() {
+            self.find_message = b"Enter search text";
+            return;
+        }
+        let current = self.range().filter(|&(start, end)| self.doc.data[start..end].eq_ignore_ascii_case(query));
+        let Some(start) = current.map(|(start, _)| start)
+            .or_else(|| self.doc.find(query, self.doc.cursor, false))
+        else {
+            self.find_message = b"No matches";
+            return;
+        };
+        if self.doc.replace(start, start + query.len(), &self.replacement.bytes[..self.replacement.len]) {
+            self.anchor = None;
+            self.selecting = false;
+            self.follow = true;
+            self.find_message = b"Replaced one";
+        } else {
+            self.find_message = b"Replace exceeds limit";
+        }
+    }
+    fn replace_all_matches(&mut self) {
+        if self.query.len == 0 {
+            self.find_message = b"Enter search text";
+            return;
+        }
+        self.find_message = match self.doc.replace_all(&self.query.bytes[..self.query.len],
+            &self.replacement.bytes[..self.replacement.len]) {
+            Some(0) => b"No matches",
+            Some(_) => {
+                self.anchor = None;
+                self.selecting = false;
+                self.follow = true;
+                b"Replaced all"
+            }
+            None => b"Replace exceeds limit",
+        };
+    }
+    fn find(&mut self, backward: bool) {
+        if self.query.len == 0 { self.begin_find(); return; }
+        let start = self.range().map_or(self.doc.cursor, |(start, _)| {
+            start + usize::from(!backward)
+        });
+        let Some(index) = self.doc.find(&self.query.bytes[..self.query.len], start, backward) else {
+            self.find_message = b"No matches";
+            if !self.finding { self.message = b"No matches"; }
+            return;
+        };
+        self.anchor = Some(index);
+        self.doc.cursor = index + self.query.len;
+        self.follow = true;
+        if self.message == b"No matches" { self.message = b""; }
+        self.find_message = self.search_hint();
     }
     fn replace(&mut self, text: &[u8]) {
         let (a, b) = self.range().unwrap_or((self.doc.cursor, self.doc.cursor));
@@ -190,6 +283,7 @@ impl Editor {
         false
     }
     fn request(&mut self, action: Action) -> bool {
+        self.finding = false;
         if self.doc.dirty() {
             self.mode = Mode::Confirm(action);
             self.message = b"Unsaved changes: S save, D discard, C cancel";
@@ -398,6 +492,38 @@ impl Editor {
                 if event & key::ALT != 0 {
                     return false;
                 }
+                if ctrl && matches!(code, 70 | 102) {
+                    self.begin_find();
+                    return false;
+                }
+                if ctrl && matches!(code, 72 | 104) {
+                    self.begin_search(true);
+                    return false;
+                }
+                if self.finding && self.replacing {
+                    match code {
+                        9 => {
+                            self.replacement_focus = !self.replacement_focus;
+                            self.find_message = self.search_hint();
+                            return false;
+                        }
+                        10 if ctrl => { self.replace_all_matches(); return false; }
+                        10 if self.replacement_focus && !shift => { self.replace_match(); return false; }
+                        _ => (),
+                    }
+                }
+                if code == key::F3 || self.finding && code == 10 {
+                    self.find(shift);
+                    return false;
+                }
+                if self.finding {
+                    if code == 27 {
+                        self.finding = false;
+                    } else if gui::edit_key(if self.replacement_focus { &mut self.replacement } else { &mut self.query }, event) {
+                        self.find_message = self.search_hint();
+                    }
+                    return false;
+                }
                 if ctrl {
                     match code {
                         65 | 97 => {
@@ -576,9 +702,7 @@ impl Editor {
         let old = self.mouse_buttons;
         self.mouse_buttons = event.buttons;
         let hit = if event.y >= 4 && event.y < 28 {
-            [(8, 72), (88, 72), (168, 72), (248, 88), (344, 72)]
-                .iter()
-                .position(|&(x, w)| event.x >= x && event.x < x + w)
+            TOOLBAR.iter().position(|&(x, w, _)| event.x >= x && event.x < x + w)
         } else {
             None
         };
@@ -590,6 +714,16 @@ impl Editor {
         }
         let mut redraw = false;
         if event.buttons & 1 != 0 && old & 1 == 0 {
+            if event.y >= self.height as i32 - 16 && self.finding {
+                let (query, replacement) = self.replacement_fields();
+                if self.replacing && replacement.contains(event.x, event.y) {
+                    self.replacement_focus = true;
+                } else if !self.replacing || query.contains(event.x, event.y) {
+                    self.replacement_focus = false;
+                }
+                self.find_message = self.search_hint();
+                return (false, true);
+            }
             self.follow = true;
             self.capture = hit;
             self.selecting = false;
@@ -600,6 +734,7 @@ impl Editor {
                 && event.y >= 32
                 && event.y < self.height as i32 - 16
             {
+                self.finding = false;
                 self.doc.cursor = self.doc.offset(
                     self.top + (event.y as usize - 32) / 16,
                     event.x as usize / 8,
@@ -625,6 +760,7 @@ impl Editor {
             redraw = true;
             if let Some(button) = self.capture.take() {
                 if Some(button) == hit {
+                    if button != 5 { self.finding = false; }
                     match button {
                         0 => return (self.save(self.name, self.name_len), true),
                         1 => return (self.request(Action::Open), true),
@@ -635,7 +771,9 @@ impl Editor {
                             self.after_save = None;
                             self.message = b"Save as: enter a filename";
                         }
-                        _ => return (self.request(Action::Quit), true),
+                        4 => return (self.request(Action::Quit), true),
+                        _ if self.finding => self.finding = false,
+                        _ => self.begin_find(),
                     }
                 }
             }
@@ -666,20 +804,11 @@ impl Editor {
         if window::draw(handle, &[Draw::rect(0, 0, self.width, 32, 0xf3f6f8)]) < 0 {
             return false;
         }
-        for (i, (x, w, label)) in [
-            (8, 72, b"Save" as &[u8]),
-            (88, 72, b"Open"),
-            (168, 72, b"New"),
-            (248, 88, b"Save as"),
-            (344, 72, b"Quit"),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let mut button = Button::new(Rect::new(*x as i32, 4, *w as i32, 24));
+        for (i, &(x, w, label)) in TOOLBAR.iter().enumerate() {
+            let mut button = Button::new(Rect::new(x, 4, w, 24));
             button.pressed = self.capture == Some(i);
             button.hover = self.hover == Some(i);
-            gui::button_flat(handle,&button,label,i==0);
+            gui::button_flat(handle,&button,label,i==0 || i==5 && self.finding);
         }
         let mut name = [b' '; 26];
         name[0] = if self.doc.dirty() { b'*' } else { b' ' };
@@ -690,14 +819,15 @@ impl Editor {
         };
         let length = text.len().min(24);
         name[2..2 + length].copy_from_slice(&text[..length]);
-        if window::draw(handle, &[Draw::text(424, 8, 0, &name)]) < 0 {
+        let title_cells = ((self.width as usize - 504) / 8).min(name.len());
+        if window::draw(handle, &[Draw::text(504, 8, 0, &name[..title_cells])]) < 0 {
             return false;
         }
         self.top = self
             .top
             .min(self.doc.line_count().saturating_sub(self.rows()));
         let range = self.range();
-        let caret = if matches!(self.mode, Mode::Edit)
+        let caret = if matches!(self.mode, Mode::Edit) && !self.finding
             && range.is_none()
             && row >= self.top
             && row < self.top + self.rows()
@@ -746,7 +876,7 @@ impl Editor {
         self.caret = caret;
         self.modal = !matches!(self.mode, Mode::Edit);
         let mut status = [b' '; 96];
-        let n = self.message.len().min(80);
+        let n = if self.finding { 0 } else { self.message.len().min(80) };
         status[..n].copy_from_slice(&self.message[..n]);
         if window::row(
             handle,
@@ -758,6 +888,21 @@ impl Editor {
         ) < 0
         {
             return false;
+        }
+        if self.finding && matches!(self.mode, Mode::Edit) {
+            let y = self.height - 16;
+            window::draw(handle, &[
+                Draw::text(8, y, 0, b"Find"),
+                Draw::text(self.width - 200, y, 0, self.find_message),
+            ]);
+            if self.replacing {
+                let (query, replacement) = self.replacement_fields();
+                window::draw(handle, &[Draw::text((query.x + query.w + 8) as u32, y, 0, b"With")]);
+                gui::text_input(handle, query, &self.query, !self.replacement_focus);
+                gui::text_input(handle, replacement, &self.replacement, self.replacement_focus);
+            } else {
+                gui::text_input(handle, Rect::new(48, y as i32, self.width as i32 - 256, 16), &self.query, true);
+            }
         }
         self.bar.range(
             self.doc.line_count().saturating_sub(self.rows()) as u32,
@@ -864,6 +1009,7 @@ fn main() -> u32 {
                 (false, true)
             }
             window::SCROLL=>{if let Some(d)=editor.dialog.as_mut(){d.event(event);}else if matches!(editor.mode,Mode::Edit){editor.follow=false;editor.top=(editor.top as i64+(event.code as i32 as i64)*3).clamp(0,editor.doc.position(editor.doc.length).0 as i64) as usize;}(false,true)},
+            window::VOLUMES_CHANGED => { if let Some(d) = editor.dialog.as_mut() { d.event(event); } (false, true) },
             window::KEY => (editor.event(event.code), true),
             window::POINTER => editor.pointer(event),
             window::CLOSE => (editor.request(Action::Quit), true),
