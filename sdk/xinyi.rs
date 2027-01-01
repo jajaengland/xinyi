@@ -58,6 +58,7 @@ pub mod key {
     pub const PAGE_DOWN: u16 = 0x108;
     pub const INSERT: u16 = 0x109;
     pub const F1: u16 = 0x120;
+    pub const F3: u16 = 0x122;
     pub const F5: u16 = 0x124;
     pub const SHIFT: u32 = 1 << 16;
     pub const CTRL: u32 = 1 << 17;
@@ -148,7 +149,7 @@ pub mod window {
     use super::window_protocol as protocol;
     #[allow(unused_imports)]
     pub use protocol::{
-        Draw, Event, CLOSE, HEIGHT, KEY, MAX_COMMANDS, POINTER, RESET, RESIZE, WIDTH, DRAG_OVER, DROP, DRAG_END, SCROLL,
+        Draw, Event, CLOSE, HEIGHT, KEY, MAX_COMMANDS, POINTER, RESET, RESIZE, WIDTH, DRAG_OVER, DROP, DRAG_END, SCROLL, VOLUMES_CHANGED,
     };
     pub fn resizable(
         handle: u32,
@@ -266,6 +267,9 @@ pub mod pty {
     pub fn copy(handle: u32) -> i32 {
         super::syscall(77, handle, 0, 0)
     }
+    pub fn has_selection(handle: u32) -> bool {
+        super::syscall(77, handle, 2, 0) == 1
+    }
     pub fn clear_selection(handle: u32) -> i32 {
         super::syscall(77, handle, 1, 0)
     }
@@ -327,7 +331,7 @@ pub mod directory {
     }
 
     #[allow(unused_imports)]
-    pub use super::directory_protocol::{Entry, Listing};
+    pub use super::directory_protocol::{is_usb_path, Entry, Listing};
     pub fn list(path: &[u8], offset: u16, out: &mut Listing) -> i32 {
         super::syscall(
             78,
@@ -335,6 +339,22 @@ pub mod directory {
             path.len() as u32 | ((offset as u32) << 16),
             out as *mut _ as u32,
         )
+    }
+    /// List the working folder without the legacy synthetic volume entry.
+    pub fn list_files(offset: u16, out: &mut Listing) -> i32 {
+        list_folder(b".", offset, out)
+    }
+    pub fn list_folder(path: &[u8], offset: u16, out: &mut Listing) -> i32 {
+        super::syscall(
+            78,
+            path.as_ptr() as u32,
+            super::directory_protocol::HIDE_VOLUME_FOLDER | path.len() as u32 | ((offset as u32) << 16),
+            out as *mut _ as u32,
+        )
+    }
+    /// List the read-only drive shortcuts exposed under /VOLUMES.
+    pub fn list_volumes(out: &mut Listing) -> i32 {
+        super::syscall(78, 0, 0, out as *mut _ as u32)
     }
     pub fn cd(path: &[u8]) -> i32 {
         super::syscall(79, path.as_ptr() as u32, path.len() as u32, 0)
@@ -403,14 +423,7 @@ pub mod heap;
 #[path = "../src/stream_protocol.rs"]
 mod stream_protocol;
 pub mod files {
-    #[repr(C)]
-    struct Request {
-        path: u32,
-        path_length: u32,
-        data: u32,
-        length: u32,
-        volume: u32,
-    }
+    use super::stream_protocol::FileRequest as Request;
     fn call(number: u32, path: &[u8], data: u32, length: usize, volume: u32) -> i32 {
         if path.is_empty() || path.len() > 105 || length > 65536 {
             return -22;

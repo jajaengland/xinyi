@@ -20,6 +20,8 @@ const BITMAP_WORDS: usize = MAX_FRAMES / 64;
 
 static mut BITMAP: [u64; BITMAP_WORDS] = [0; BITMAP_WORDS];
 
+static USABLE: AtomicU32 = AtomicU32::new(0);
+pub fn usable_frames() -> u32 { USABLE.load(Ordering::Relaxed) }
 static AVAILABLE_FRAMES: AtomicU32 = AtomicU32::new(0);
 static FREE_FRAMES: AtomicU32 = AtomicU32::new(0);
 static HINT: AtomicU32 = AtomicU32::new(0);
@@ -132,6 +134,10 @@ pub fn init() -> Stats {
             open_range(start, end);
         }
     }
+
+    // Count firmware-usable RAM before subtracting kernel and boot reservations.
+    let total = (0..BITMAP_WORDS).map(|i| unsafe { bitmap_pointer().add(i).read().count_zeros() }).sum();
+    USABLE.store(total, Ordering::Relaxed);
 
     // Real-mode data, VGA memory, and the multiboot structures normally live
     // here. Never hand out frames below 1 MiB.

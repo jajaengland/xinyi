@@ -8,7 +8,9 @@ use crate::{
     usermode,
 };
 use core::arch::asm;
-pub const LIMIT: usize = 8;
+use crate::desktop_shell::TASKS;
+// Leave room for terminal children when all desktop slots are occupied.
+pub const LIMIT: usize = TASKS + 4;
 #[derive(Clone, Copy)]
 enum Pause {
     Timer,
@@ -39,21 +41,35 @@ static mut REQUEST: Option<Launch> = None;
 static mut RUNNING: usize = 0;
 static mut ROOTS: usize = 0;
 static mut DIRECTORIES:[Option<crate::fs_path::Path>;LIMIT]=[None;LIMIT];
-static mut KILLS: [u32; 8] = [0; 8];
+static mut KILLS: [u32; LIMIT] = [0; LIMIT];
 #[derive(Clone, Copy)]
-struct Process {
-    pid: u32,
-    name: [u8; 8],
-    name_length: usize,
+pub(crate) struct Process {
+    pub pid: u32,
+    pub name: [u8; 8],
+    pub name_length: usize,
     state: State,
-    memory_kib: u32,
+    pub memory_kib: u32,
+    pub surface_kib:u32,
+    pub usage:crate::monitor::Usage,
     terminal: bool,
     disk: bool,
     profile: crate::permissions::Profile,
 }
+impl Process {
+    pub(crate) fn state_label(&self) -> &'static str {
+        if self.disk { "disk" } else { match self.state {
+            State::Ready => "ready",
+            State::Sleep(_) => "sleep",
+            State::Waiting => "waiting",
+        }}
+    }
+}
 // Published by the dispatcher before servicing shell commands. Never borrow
 // live Job records while a terminal command can request their termination.
 static mut PROCESSES: [Option<Process>; LIMIT] = [None; LIMIT];
+pub(crate) fn processes() -> [Option<Process>; LIMIT] {
+    unsafe { core::ptr::addr_of!(PROCESSES).read() }
+}
 
 fn sync_processes(jobs: &[Option<Job>; LIMIT]) {
     let snapshot = core::array::from_fn(|i| jobs[i].as_ref().map(|job| Process {
@@ -61,6 +77,8 @@ fn sync_processes(jobs: &[Option<Job>; LIMIT]) {
         name: job.name,
         name_length: job.name_length,
         state: job.state,
+        surface_kib:crate::multi_window::surface_kib(job.pid),
+        usage:job.usage,
         memory_kib: (job.program.image.top() - job.program.image.base()
             + job.program.stack.top() - job.program.stack.base()
             + job.stack.top() - job.stack.base()) / 1024 + job.space.memory_kib(),
@@ -75,11 +93,7 @@ pub fn list_processes() {
     let snapshot = unsafe { core::ptr::addr_of!(PROCESSES).read() };
     crate::println!("PID  NAME      STATE    KiB  TYPE  ACCESS");
     for process in snapshot.iter().flatten() {
-        let state = if process.disk { "disk" } else { match process.state {
-            State::Ready => "ready",
-            State::Sleep(_) => "sleep",
-            State::Waiting => "waiting",
-        }};
+        let state = process.state_label();
         let name = core::str::from_utf8(&process.name[..process.name_length]).unwrap_or("?");
         crate::println!("{:<4} {:<8} {:<7} {:>5}  {}  {}", process.pid, name, state,
             process.memory_kib, if process.terminal { "text" } else { "app" },process.profile.label());
@@ -134,7 +148,7 @@ pub fn request_launch(command: &str) -> Result<(), i32> {
     if crate::pty::current().is_some_and(|id| !crate::pty::can_launch(id)) {
         return Err(-16);
     }
-    if unsafe { RUNNING } >= LIMIT || crate::pty::current().is_none() && unsafe { ROOTS } >= 4 {
+    if unsafe { RUNNING } >= LIMIT || crate::pty::current().is_none() && unsafe { ROOTS } >= TASKS {
         return Err(-24);
     }
     if unsafe { (&*core::ptr::addr_of!(REQUEST)).is_some() } {
@@ -322,6 +336,7 @@ impl Drop for HostFpu {
     }
 }
 struct Job {
+    usage:crate::monitor::Usage,
     pid: u32,
     program: loader::LoadedProgram,
     space: paging::AddressSpace,
@@ -368,6 +383,7 @@ fn job_from_program(path:&str,arguments:&[u8],mut program:loader::LoadedProgram)
     name[..name_length].copy_from_slice(&stem[..name_length]);
     let entry=program.layout.entry;
     Ok(Job {
+        usage:crate::monitor::Usage::default(),
         pid,
         program,
         space,
@@ -468,7 +484,7 @@ pub fn terminal_desktop() {
     run(jobs, true);
 }
 fn root_slot(jobs: &[Option<Job>; LIMIT]) -> Option<usize> {
-    (0..4).find(|&i| !jobs.iter().flatten().any(|j| j.task_slot == Some(i)))
+    (0..TASKS).find(|&i| !jobs.iter().flatten().any(|j| j.task_slot == Some(i)))
 }
 fn sync_tasks(jobs: &mut [Option<Job>; LIMIT]) {
     let mut slots: [Option<usize>; LIMIT] = core::array::from_fn(|i| jobs[i].as_ref().and_then(|job| job.task_slot));
@@ -485,7 +501,7 @@ fn sync_tasks(jobs: &mut [Option<Job>; LIMIT]) {
             .filter(|j| j.task_slot.is_some())
             .count();
     }
-    let mut tasks = [None; 4];
+    let mut tasks = [None; TASKS];
     for job in jobs.iter().flatten() {
         if let Some(i) = job.task_slot {
             tasks[i] = Some(crate::desktop_shell::Task {
@@ -594,7 +610,21 @@ fn run(mut jobs: [Option<Job>; LIMIT], desktop: bool) {
     }
     let (mut last, mut switches, mut preemptions, mut sleeps, mut waits) =
         (LIMIT - 1, 0u32, 0u32, 0u32, 0u32);
+    let mut since=crate::monitor::stamp();
+    let mut sample_tick=crate::interrupts::timer_ticks();
+    let mut idle=0u64;
+    crate::monitor::reset();
     loop {
+        let tick=crate::interrupts::timer_ticks();
+        if tick.wrapping_sub(sample_tick)>=100 {
+            let now=crate::monitor::stamp();
+            let span=now.saturating_sub(since);
+            crate::monitor::sample(span,idle,tick.wrapping_sub(sample_tick),jobs.iter().flatten().count() as u32);
+            for job in jobs.iter_mut().flatten() {job.usage.sample(span);}
+            since=now;
+            sample_tick=tick;
+            idle=0;
+        }
         // A text task keeps its context while its newly-created terminal opens.
         crate::network::poll();
         for i in 0..LIMIT {
@@ -702,7 +732,11 @@ fn run(mut jobs: [Option<Job>; LIMIT], desktop: bool) {
                 let directory = crate::diskfs::directory();
                 crate::diskfs::set_directory(job.directory);
                 crate::pty::set_current(job.tty);
+                let started=crate::monitor::stamp();
                 let result = usermode::io_context(&job.program, &job.space, pid, || worker.step());
+                job.usage.elapsed+=crate::monitor::stamp().saturating_sub(started);
+                job.usage.io(crate::disk_io::slice_sectors());
+                crate::monitor::record_io(crate::disk_io::slice_sectors());
                 crate::pty::set_current(None);
                 job.directory = crate::diskfs::directory();
                 unsafe { DIRECTORIES[index] = Some(job.directory); }
@@ -741,18 +775,25 @@ fn run(mut jobs: [Option<Job>; LIMIT], desktop: bool) {
             }
         }
         let Some(index) = next else {
-            io_idle_slices += 1;
-            // Continue useful disk work while apps sleep. Firmware repeatedly
-            // resets the PIT, so periodically leave one full IRQ window open
-            // to keep sleepers/timers progressing even on the BIOS backend.
-            if !crate::disk_io::busy() || io_idle_slices >= 8 {
+            let started=crate::monitor::stamp();
+            if !crate::disk_io::busy() {
                 io_idle_slices = 0;
                 crate::idle::wait_for_pointer();
+            } else if crate::bios::available() {
+                // Firmware repeatedly resets the PIT. Leave an IRQ window
+                // periodically so timers can advance during BIOS I/O.
+                io_idle_slices += 1;
+                if io_idle_slices >= 8 {
+                    io_idle_slices = 0;
+                    crate::idle::wait_for_pointer();
+                }
             }
+            idle+=crate::monitor::stamp().saturating_sub(started);
             continue;
         };
         io_idle_slices = 0;
         last = index;
+        crate::monitor::activity();
         let job = jobs[index].as_mut().unwrap();
         job.state = State::Ready;
         switches = switches.wrapping_add(1);
@@ -763,9 +804,11 @@ fn run(mut jobs: [Option<Job>; LIMIT], desktop: bool) {
         let previous_directory = crate::diskfs::directory();
         crate::diskfs::set_directory(job.directory);
         crate::pty::set_current(job.tty);
+        let started=crate::monitor::stamp();
         job.fpu.restore();
         let outcome = usermode::quantum(&job.program, &job.space, &job.stack, job.pid, &job.cpu);
         job.fpu.save();
+        job.usage.elapsed+=crate::monitor::stamp().saturating_sub(started);
         crate::pty::set_current(None);
         job.directory = crate::diskfs::directory();
         unsafe {DIRECTORIES[index]=Some(job.directory);}

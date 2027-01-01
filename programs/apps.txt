@@ -17,3 +17,4 @@ trash|programs/trash/main.rs|Restore files from the recycle bin
 image|programs/image/main.rs|Read-only BMP image viewer|elf
 appmgr|programs/appmgr/main.rs|Manage installed application bundles|elf
 hardware|programs/hardware/main.rs|Browse detected devices and driver status
+monitor|programs/monitor/main.rs|CPU, memory, disk activity and processes
