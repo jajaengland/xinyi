@@ -83,15 +83,11 @@ def main():
             baseline = frames()
             guest.type('desktop\n')
             until(lambda: 'Desktop scheduler: ready' in log(), 'Desktop startup')
-            names = sorted(path.split('/')[-1][:-4] for path in tree()
-                           if path.startswith('APPS/') and path.count('/') in (1,2)
-                           and path.endswith(('.BIN', '.ELF')))
 
             def launch(name):
                 start = len(log())
-                guest.key('ctrl-esc'); guest.key('home')
-                for _ in range(names.index(name)): guest.key('down')
-                guest.key('ret')
+                guest.key('ctrl-esc')
+                guest.type(name.lower() + '\n')
                 pattern = r'Desktop: launch pid=(\d+) path=/APPS/(?:[A-Z0-9_]+/)?' + name + r'\.(BIN|ELF)'
                 until(lambda: re.search(pattern, log()[start:]), 'Launch ' + name)
                 pid = int(re.search(pattern, log()[start:])[1])

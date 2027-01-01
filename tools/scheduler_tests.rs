@@ -27,3 +27,10 @@ use scheduler_model::{State, due, runnable};
     scheduler_model::compact_roots(&mut slots);
     assert_eq!(slots, [Some(2), None, Some(0), Some(1), None, None, None, None]);
 }
+
+#[test]
+fn upper_task_slots_compact_in_display_order_across_process_holes() {
+    let mut slots=[Some(7),None,Some(2),Some(5),None,Some(1),Some(6),None,None,Some(0),None,None];
+    scheduler_model::compact_roots(&mut slots);
+    assert_eq!(slots,[Some(5),None,Some(2),Some(3),None,Some(1),Some(4),None,None,Some(0),None,None]);
+}

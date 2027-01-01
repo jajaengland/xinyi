@@ -12,9 +12,7 @@ pub struct Request {
     pub volume: u32,
 }
 
-pub fn handles(number: u32, a: u32) -> bool {
-    matches!(number, 57 | 58 | 78..=81 | 88..=94 | 102) || matches!(number,106|107)&&a!=0 || number == 84 && a == 2
-}
+pub use crate::deferred_io::handles;
 
 static mut ACTIVE: bool = false;
 static mut EXECUTING: bool = false;
@@ -22,6 +20,14 @@ static mut OWNER: u32 = 0;
 static mut REQUEST: Request = Request { number: 0, a: 0, b: 0, c: 0, volume: 0 };
 static mut HOST_SP: u32 = 0;
 static mut WORKER_SP: u32 = 0;
+// Successful logical transfers for this worker slice, including cache hits.
+static mut SECTORS: [u32;2] = [0;2];
+pub fn record(write:bool, sectors:u32) {
+    unsafe {
+        if EXECUTING { SECTORS[write as usize] = SECTORS[write as usize].saturating_add(sectors); }
+    }
+}
+pub fn slice_sectors()->[u32;2] {unsafe {SECTORS}}
 static mut BLOCKS: u32 = 0;
 static mut SLICE: u32 = 0;
 static mut DONE: bool = false;
@@ -93,6 +99,7 @@ impl Worker {
         unsafe {
             assert!(!DONE);
             SLICE = 0;
+            SECTORS = [0;2];
             EXECUTING = true;
             xinyi_io_switch(core::ptr::addr_of_mut!(HOST_SP), WORKER_SP);
             EXECUTING = false;
@@ -127,10 +134,11 @@ extern "C" fn entry() -> ! {
         let result=if cancel_requested() {drop(result);Err("App load cancelled.")} else {result};
         let code=if result.is_ok() {0} else {(-5i32) as u32};
         unsafe {LOADED=Some(result);}code
-    } else if !crate::usermode::profile().allows(request.number,request.a) {
-        (-13i32) as u32
-    } else if request.volume != crate::diskfs::volume_epoch() {
-        (-116i32) as u32
+    } else if let Err(error) = crate::deferred_io::validate(
+        request.number, request.a, crate::usermode::profile(),
+        request.volume, crate::diskfs::volume_epoch(),
+    ) {
+        error as u32
     } else { match request.number {
         57 | 58 => crate::files_api::syscall(0x1b, request.number, request.a, request.b, request.c),
         78..=81 => crate::directory_api::syscall(0x1b, request.number, request.a, request.b, request.c),
@@ -139,6 +147,7 @@ extern "C" fn entry() -> ! {
         88..=90 => crate::files_api::large(0x1b, request.number, request.a, request.b, request.c),
         106 => crate::wallpaper::syscall(0x1b,request.a,request.b,request.c),
         107 => crate::hardware::query(0x1b,request.a,request.b,request.c),
+        108 => crate::display::syscall(0x1b,request.a,request.b,request.c),
         102 => crate::app_install::syscall(0x1b,request.a,request.b,request.c),
         _ => (-38i32) as u32,
     }};
