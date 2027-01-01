@@ -54,7 +54,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cargo "+$XINYI_RUST_TOOLCHAIN" build --release -Z build-std=core 2>&1 | tee target/ci/build.log
+          python tools/build_kernel.py 2>&1 | tee target/ci/build.log
 
       - name: Check desktop startup and console fallback
         shell: bash

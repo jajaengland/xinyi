@@ -31,7 +31,7 @@ fn main() {
         .arg("--output-dir").arg(&out_dir)
         .status().expect("Standard applications require Python 3 on PATH (or PYTHON)");
     assert!(status.success(), "Application build failed");
-    for path in ["programs", "sdk", "assets", "src", "tools/build_apps.py", "tools/build_program.py", "i686-unknown-none.json"] {
+    for path in ["programs", "sdk", "assets", "src", "tools/build_apps.py", "tools/build_program.py", "tools/build_kernel.py", "i686-unknown-none.json"] {
         println!("cargo:rerun-if-changed={path}");
     }
 

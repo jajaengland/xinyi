@@ -1,5 +1,6 @@
 """Build freestanding Rust as a Xinyi flat BIN or static ELF32 executable."""
 import argparse
+from build_kernel import toolchain as kernel_toolchain
 import json
 import os
 from pathlib import Path
@@ -54,14 +55,22 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--format", choices=("flat","elf"), default="flat")
+    parser.add_argument("--link-object", type=Path, action="append", default=[],
+                        help="Link a freestanding i386 object into an ELF program")
     args = parser.parse_args()
     if not args.source.is_file():
         parser.error("Source file does not exist")
     if args.output.exists() and not args.force:
         parser.error("Output exists; use --force to replace it")
+    if args.link_object and args.format != "elf":
+        parser.error("--link-object requires --format elf")
+    if any(not path.is_file() for path in args.link_object):
+        parser.error("Link object does not exist")
+    objects = [flag for path in args.link_object
+               for flag in ("-C", f"link-arg={path.resolve()}")]
     def run(*command):
         return subprocess.check_output(command, text=True)
-    toolchain = "+" + os.environ.get("XINYI_RUST_TOOLCHAIN", "nightly")
+    toolchain = "+" + kernel_toolchain()
     sysroot = Path(run("rustc", toolchain, "--print", "sysroot").strip())
     host = next(line.split(": ", 1)[1] for line in run("rustc", toolchain, "-vV").splitlines() if line.startswith("host: "))
     linker = sysroot / "lib/rustlib" / host / "bin" / ("rust-lld.exe" if host.endswith("windows-msvc") or host.endswith("windows-gnu") else "rust-lld")
@@ -76,7 +85,8 @@ def main():
                         "--release", "--offline", "-Z", "build-std=core,alloc" if args.format=="elf" else "build-std=core", "--message-format=json", "--",
                         "-C", "relocation-model=static",
                         "-C", f"linker={linker}", "-C", f"link-arg=-T{ROOT / ('sdk/user-elf.ld' if args.format=='elf' else 'sdk/user.ld')}",
-                        "-C", "link-arg=--gc-sections", *(["--cfg","xinyi_elf"] if args.format=="elf" else [])], capture_output=True, text=True)
+                        "-C", "link-arg=--gc-sections", *(["--cfg","xinyi_elf"] if args.format=="elf" else []),
+                        *objects], capture_output=True, text=True)
         sys.stderr.write(built.stderr)
         artifacts = []
         for line in built.stdout.splitlines():
