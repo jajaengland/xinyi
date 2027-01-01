@@ -27,7 +27,14 @@ pub fn restore(index:usize,volume:u32)->i32 {
 /// Permanently remove one completed record. A marked interrupted purge may be retried.
 /// Preflight refuses more than 32 payload entries before changing metadata or data.
 pub fn purge(index:usize,volume:u32)->i32 {
- let mut record=match read(index,volume){Ok(r) if r.ready||r.purging=>r,Ok(_)=>return -16,Err(e)=>return e};
+ let mut record=match read(index,volume){
+  Ok(r) if r.ready||r.purging=>r,
+  Ok(_)=>return -16,
+  // Older FAT32 builds could delete both files but leave the empty record
+  // directory. rmdir refuses if any payload or other entry is still present.
+  Err(-2) if index<1024=>return directory::action_on(&model::entry(index),2,volume),
+  Err(e)=>return e,
+ };
  if directory::volume()!=volume{return -116;}
  let root=model::entry(index);let mut listing=directory::Listing::new();let r=directory::list(&root,0,&mut listing);if r<0{return r;}
  if listing.total>2{return -22;}let mut present=false;

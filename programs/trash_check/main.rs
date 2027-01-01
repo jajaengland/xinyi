@@ -7,6 +7,16 @@ fn saved(p:&[u8],data:&[u8],v:u32){check(f::save_on(p,data,v)>=0);}
 fn main()->u32 {
  let mut args=[0;128];let argc=xinyi::arguments(&mut args);if argc==4&&&args[..4]==b"clip" {let mut clip=xinyi::file_clipboard::Selection::new();check(xinyi::file_clipboard::get(&mut clip)==0);check(clip.count==2&&clip.cut==0&&clip.version==1);xinyi::write(b"Desktop recycle clipboard preserved!\n");return 0;}
  let v=d::volume();
+ if argc==8&&&args[..8]==b"fatpurge" {
+  saved(b"/PURGE.TXT",b"delete me",v);check(t::recycle(b"/PURGE.TXT",false,v)==0);
+  check(t::purge(0,v)==0);check(t::read(0,v).is_err());
+  let root=b"/TRASH/T0000000";check(d::action_on(root,0,v)==0);
+  saved(b"/TRASH/T0000000/ITEM",b"recover me",v);check(t::purge(0,v)<0);
+  let mut bytes=[0;16];check(f::read_on(b"/TRASH/T0000000/ITEM",&mut bytes,v)==10);
+  check(d::action_on(b"/TRASH/T0000000/ITEM",1,v)==0);
+  check(t::purge(0,v.wrapping_add(1))==-116);check(t::purge(0,v)==0);
+  xinyi::write(b"FAT32 purge checks passed!\n");return 0;
+ }
  if argc==5&&&args[..5]==b"purge" {
   check(d::action_on(b"/PCHECK",0,v)==0);saved(b"/PCHECK/A.TXT",b"delete me",v);check(t::recycle(b"/PCHECK/A.TXT",false,v)==0);check(t::purge(0,v.wrapping_add(1))==-116);check(t::purge(0,v)==0);check(t::read(0,v).is_err());
   check(d::action_on(b"/PCHECK/DIR",0,v)==0);check(d::action_on(b"/PCHECK/DIR/SUB",0,v)==0);saved(b"/PCHECK/DIR/SUB/A.TXT",b"nested",v);check(t::recycle(b"/PCHECK/DIR",true,v)==0);check(t::purge(0,v)==0);check(t::read(0,v).is_err());

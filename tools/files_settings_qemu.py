@@ -58,21 +58,21 @@ def main():
     x,y=rect(pid);return x+8,y+34
    def tree():return inspect_tree(image,2048)[0]
    def chosen(pid,row):
-    addr,w,h=window(pid);return int.from_bytes(mem(addr+((80+row*16)*w+8)*4,4),'little')==0x2b5268
+    addr,w,h=window(pid);return int.from_bytes(mem(addr+((80+row*16)*w+120)*4,4),'little')==0x2b5268
    def modifier(name,down):g.call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':name}}}]});time.sleep(.08)
    def right(x,y):
     move(x,y)
     for down in [True,False]:g.call('input-send-event',{'events':[{'type':'btn','data':{'button':'right','down':down}}]});time.sleep(.08)
-   first=launch('FILES');x,y=coords(first);click(x+32,y+104);g.key('ret');time.sleep(.2)
-   click(x+32,y+104);modifier('ctrl',True);click(x+32,y+120);modifier('ctrl',False);until(lambda:chosen(first,1) and chosen(first,2),'Ctrl selection')
-   click(x+32,y+104);modifier('shift',True);click(x+32,y+136);modifier('shift',False);until(lambda:all(chosen(first,i) for i in range(1,4)),'Shift range')
-   modifier('ctrl',True);click(x+32,y+120);modifier('ctrl',False);until(lambda:chosen(first,1) and not chosen(first,2) and chosen(first,3),'Ctrl toggle')
-   right(x+32,y+104);click(x+60,y+104+4+2*22+10);until(lambda:'Copy selected.' in status(first),'Stage copy: '+status(first));g.key('ctrl-q');until(lambda:f'Scheduler: exit pid={first}' in log(),'Source close')
-   other=launch('FILES');x,y=coords(other);click(x+32,y+120);g.key('ret');time.sleep(.2);right(x+300,y+300);click(x+330,y+min(300,window(other)[2]-206)+4+4*22+10)
+   first=launch('FILES');x,y=coords(first);click(x+144,y+104);g.key('ret');time.sleep(.2)
+   click(x+144,y+104);modifier('ctrl',True);click(x+144,y+120);modifier('ctrl',False);until(lambda:chosen(first,1) and chosen(first,2),'Ctrl selection')
+   click(x+144,y+104);modifier('shift',True);click(x+144,y+136);modifier('shift',False);until(lambda:all(chosen(first,i) for i in range(1,4)),'Shift range')
+   modifier('ctrl',True);click(x+144,y+120);modifier('ctrl',False);until(lambda:chosen(first,1) and not chosen(first,2) and chosen(first,3),'Ctrl toggle')
+   right(x+144,y+104);click(x+172,y+104+4+2*22+10);until(lambda:'Copy selected.' in status(first),'Stage copy: '+status(first));g.key('ctrl-q');until(lambda:f'Scheduler: exit pid={first}' in log(),'Source close')
+   other=launch('FILES');x,y=coords(other);click(x+144,y+120);g.key('ret');time.sleep(.2);right(x+300,y+300);click(x+330,y+min(300,window(other)[2]-206)+4+4*22+10)
    until(lambda:tree().get('DST/A.TXT')==b'alpha' and tree().get('DST/C.TXT')==b'gamma','Cross-window copy');assert 'DST/B.TXT' not in tree()
-   g.key('backspace');time.sleep(.2);click(x+32,y+104);g.key('ret');time.sleep(.2);click(x+32,y+88);g.key('ctrl-x');g.key('backspace');time.sleep(.2);click(x+32,y+120);g.key('ret');time.sleep(.2);g.key('ctrl-v')
+   g.key('backspace');time.sleep(.2);click(x+144,y+104);g.key('ret');time.sleep(.2);click(x+144,y+88);g.key('ctrl-x');g.key('backspace');time.sleep(.2);click(x+144,y+120);g.key('ret');time.sleep(.2);g.key('ctrl-v')
    until(lambda:tree().get('DST/FOLDER/SUB/N.TXT')==b'nested' and 'SRC/FOLDER/SUB/N.TXT' not in tree(),'Recursive folder move')
-   click(x+32,y+88);modifier('ctrl',True);click(x+32,y+104);modifier('ctrl',False);g.key('delete');g.key('n');assert tree().get('DST/A.TXT')==b'alpha';g.key('delete');g.key('y');until(lambda:'DST/A.TXT' not in tree() and 'DST/C.TXT' not in tree(),'Batch delete');assert tree()['DST/FOLDER/SUB/N.TXT']==b'nested'
+   click(x+144,y+88);modifier('ctrl',True);click(x+144,y+104);modifier('ctrl',False);g.key('delete');g.key('n');assert tree().get('DST/A.TXT')==b'alpha';g.key('delete');g.key('y');until(lambda:'DST/A.TXT' not in tree() and 'DST/C.TXT' not in tree(),'Batch delete');assert tree()['DST/FOLDER/SUB/N.TXT']==b'nested'
    settings=launch('SETTINGS');sx,sy=coords(settings)
    # Exact custom RGB entry for desktop, then title bar; Save also applies.
    click(sx+120,sy+218);g.type('294f9c\n');click(sx+50,sy+80);click(sx+120,sy+218);g.type('526a83\n');click(sx+160,sy+356)

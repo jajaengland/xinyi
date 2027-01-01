@@ -69,16 +69,16 @@ def main():
             def button(down):
                 guest.call('input-send-event',{'events':[{'type':'btn','data':{'button':'left','down':down}}]});time.sleep(.08)
             def click(x,y): move(wx+8+x,wy+34+y);button(True);button(False)
-            def line(y,x=8,count=12,fg=0):
+            def line(y,x=120,count=12,fg=0):
                 path=d/'pixels.bin'; guest.call('human-monitor-command', {'command-line':f'pmemsave {address+y*width*4:#x} {width*16*4} "{path.as_posix()}"'})
                 pixels=array('I');pixels.frombytes(path.read_bytes())
                 return ''.join(glyphs.get(bytes(pixels[dy*width+x+col*8+dx]==fg for dy in range(16) for dx in range(8)), '?') for col in range(count)).rstrip()
             until(lambda: line(80,fg=0xffffff)=='SUB', 'Initial physical-order listing')
-            guest.key('shift-tab');guest.key('ret')  # Reverse wrap from the list to Next.
+            guest.key('shift-tab');guest.key('shift-tab');guest.key('ret')  # Skip Drives to reach Next.
             until(lambda: line(80).startswith('F'), 'Keyboard Next did not advance the listing')
             guest.key('home')  # List navigation returns focus from the toolbar.
             until(lambda: line(80,fg=0xffffff)=='SUB', 'Home did not return to the first item')
-            click(40,70)
+            click(152,70)
             until(lambda: line(96)=='F00.TXT', 'Name sort did not include entries beyond first page')
             guest.key('home');guest.key('down')
             for _ in range(7): guest.key('tab')  # File list to More.
@@ -87,7 +87,7 @@ def main():
             assert line(152,40)=='F00.TXT' and line(184,208,10)=='1', 'Wrong properties after sorting'
             guest.key('esc');guest.key('home');guest.key('down');guest.key('shift-down');guest.key('ctrl-c')
             guest.key('home');guest.key('ret')
-            until(lambda: '/BROWSE/SUB' in line(40,224,min(60,(width-232)//8),fg=0x20384d), 'Copy destination did not open')
+            until(lambda: 'A:\\BROWSE\\SUB' in line(40,224,min(60,(width-232)//8),fg=0x20384d), 'Copy destination did not open')
             guest.key('ctrl-v')
             def copied():
                 try:
@@ -97,16 +97,16 @@ def main():
             until(copied, 'Sorted Shift-selection copied the wrong files')
             guest.dismiss_dialogs(pid, wait=True)
             guest.key('alt-left')
-            until(lambda: line(40,224,min(60,(width-232)//8),fg=0x20384d)=='/BROWSE', 'Back after sorted copy failed')
+            until(lambda: line(40,224,min(60,(width-232)//8),fg=0x20384d)=='A:\\BROWSE', 'Back after sorted copy failed')
             guest.key('home');guest.key('ret')
-            until(lambda: '/BROWSE/SUB' in line(40,224,min(60,(width-232)//8),fg=0x20384d), 'Folder did not open')
+            until(lambda: 'A:\\BROWSE\\SUB' in line(40,224,min(60,(width-232)//8),fg=0x20384d), 'Folder did not open')
             guest.key('alt-left')
-            until(lambda: line(40,224,min(60,(width-232)//8),fg=0x20384d)=='/BROWSE', 'Back navigation failed')
+            until(lambda: line(40,224,min(60,(width-232)//8),fg=0x20384d)=='A:\\BROWSE', 'Back navigation failed')
             guest.key('alt-right')
-            until(lambda: '/BROWSE/SUB' in line(40,224,min(60,(width-232)//8),fg=0x20384d), 'Forward navigation failed')
+            until(lambda: 'A:\\BROWSE\\SUB' in line(40,224,min(60,(width-232)//8),fg=0x20384d), 'Forward navigation failed')
             guest.key('alt-left')
-            until(lambda: line(40,224,min(60,(width-232)//8),fg=0x20384d)=='/BROWSE', 'Second Back failed')
-            click(40,70)
+            until(lambda: line(40,224,min(60,(width-232)//8),fg=0x20384d)=='A:\\BROWSE', 'Second Back failed')
+            click(152,70)
             until(lambda: line(96)=='F35.TXT', 'Descending global sort failed')
             click(570,70)
             until(lambda: line(96)=='F00.TXT', 'Ascending size sort failed')
@@ -119,27 +119,27 @@ def main():
             assert line(152,40)=='F35.TXT' and line(184,208,10)=='36', 'Wrong last-page selection/properties'
             guest.key('esc')
             guest.key('ctrl-3')
-            until(lambda: line(64,8,5)=='Icons', 'Icon view did not appear')
+            until(lambda: line(64,120,5)=='Icons', 'Icon view did not appear')
             guest.key('home');guest.key('right');guest.key('alt-ret')
             until(lambda: line(120,40,10)=='Properties', 'Icon selection failed')
             assert line(152,40)=='F00.TXT', 'Icon right-arrow selected wrong file'
             guest.key('esc')
-            click(180,110);guest.key('alt-ret')
+            click(305,110);guest.key('alt-ret')
             until(lambda: line(120,40,10)=='Properties', 'Icon mouse selection failed')
             assert line(152,40)=='F00.TXT', 'Icon click selected wrong file'
             guest.key('esc')
-            move(wx+8+420,wy+34+110);button(True);move(wx+8+440,wy+34+110);move(wx+8+60,wy+34+110);button(False)
+            move(wx+8+565,wy+34+110);button(True);move(wx+8+580,wy+34+110);move(wx+8+175,wy+34+110);button(False)
             def icon_drop():
                 try: return inspect_tree(image,2048)[0].get('BROWSE/SUB/F02.TXT')==b'xxx'
                 except AssertionError: return False
             until(icon_drop, 'Icon folder drop chose the wrong destination')
             guest.dismiss_dialogs(pid, wait=True)
             guest.key('home');guest.key('ret')
-            until(lambda: '/BROWSE/SUB' in line(40,224,min(60,(width-232)//8),fg=0x20384d), 'Icon folder open failed')
+            until(lambda: 'A:\\BROWSE\\SUB' in line(40,224,min(60,(width-232)//8),fg=0x20384d), 'Icon folder open failed')
             guest.key('ctrl-d')
             until(lambda: b'/BROWSE/SUB' in inspect_tree(image,2048)[0].get('FAVS.CFG',b''), 'Favourite did not save')
             guest.key('end');guest.key('ctrl-c');guest.key('alt-left')
-            until(lambda: line(40,224,min(60,(width-232)//8),fg=0x20384d)=='/BROWSE', 'Icon Back failed')
+            until(lambda: line(40,224,min(60,(width-232)//8),fg=0x20384d)=='A:\\BROWSE', 'Icon Back failed')
             guest.key('ctrl-v')
             until(lambda: line(128,40,16)=='Copying items', 'Transfer item progress did not appear')
             assert line(160,136,1)=='0' and line(160,216,1)=='1', 'Transfer displayed incorrect completed/total counts'
@@ -149,25 +149,25 @@ def main():
             until(big_copied, 'Icon copy produced incorrect contents')
             guest.dismiss_dialogs(pid, wait=True)
             guest.key('ctrl-2')
-            until(lambda: line(64,8,7)=='Compact', 'Compact view did not appear')
+            until(lambda: line(64,120,7)=='Compact', 'Compact view did not appear')
             guest.key('home');guest.key('right');guest.key('alt-ret')
             until(lambda: line(120,40,10)=='Properties', 'Compact selection failed')
             assert line(152,40)=='F00.TXT', 'Compact right-arrow selected wrong file'
-            guest.key('esc');click(250,92);guest.key('alt-ret')
+            guest.key('esc');click(400,92);guest.key('alt-ret')
             until(lambda: line(120,40,10)=='Properties', 'Compact mouse selection failed')
             assert line(152,40)=='F00.TXT', 'Compact click selected wrong file'
             guest.key('esc');guest.key('ctrl-b')
-            until(lambda: line(147,40,40,fg=0xffffff)=='/BROWSE/SUB', 'Places did not list saved favourite')
+            until(lambda: line(147,40,40,fg=0xffffff)=='A:\\BROWSE\\SUB', 'Places did not list saved favourite')
             guest.key('ret')
-            until(lambda: '/BROWSE/SUB' in line(40,224,min(60,(width-232)//8),fg=0x20384d), 'Favourite did not navigate')
+            until(lambda: 'A:\\BROWSE\\SUB' in line(40,224,min(60,(width-232)//8),fg=0x20384d), 'Favourite did not navigate')
             guest.key('alt-left');guest.key('ctrl-1')
-            until(lambda: line(64,8,4)=='Name', 'Details view did not return')
+            until(lambda: line(64,120,4)=='Name', 'Details view did not return')
             start = len(log())
             move(wx+100,wy+15);button(True);button(False);button(True);button(False)
             until(lambda: re.search(r'Multiwindow: resized pid='+str(pid)+r' surface=([0-9a-f]+) client=792x512',log()[start:]), 'Files did not maximise')
             resized = re.search(r'Multiwindow: resized pid='+str(pid)+r' surface=([0-9a-f]+) client=(\d+)x(\d+) pos=(\d+),(\d+)',log()[start:])
             address,width,height,wx,wy=int(resized[1],16),*map(int,resized.groups()[1:])
-            until(lambda: line(40,224,min(60,(width-232)//8),fg=0x20384d)=='/BROWSE', 'Maximised path/footer failed to reflow')
+            until(lambda: line(40,224,min(60,(width-232)//8),fg=0x20384d)=='A:\\BROWSE', 'Maximised path/footer failed to reflow')
             assert line(64,248,4)=='Type', 'Maximising lost custom columns'
             guest.key('ctrl-q')
             until(lambda: f'Scheduler: exit pid={pid} code=0' in log(), 'Files did not exit cleanly')
@@ -181,8 +181,8 @@ def main():
             m=re.search(r'Multiwindow: open pid=(\d+) handle=\d+ surface=([0-9a-f]+) client=(\d+)x(\d+) pos=(\d+),(\d+)',log()[start:])
             pid,address,width,height,wx,wy=int(m[1]),int(m[2],16),*map(int,m.groups()[2:])
             guest.key('ctrl-b')
-            until(lambda: line(147,40,40,fg=0xffffff)=='/BROWSE/SUB', 'Favourite was lost after cold boot')
-            guest.key('ret');until(lambda: '/BROWSE/SUB' in line(40,224,min(60,(width-232)//8),fg=0x20384d), 'Cold-boot favourite did not open')
+            until(lambda: line(147,40,40,fg=0xffffff)=='A:\\BROWSE\\SUB', 'Favourite was lost after cold boot')
+            guest.key('ret');until(lambda: 'A:\\BROWSE\\SUB' in line(40,224,min(60,(width-232)//8),fg=0x20384d), 'Cold-boot favourite did not open')
             guest.key('ctrl-d')
             until(lambda: inspect_tree(image,2048)[0].get('FAVS.CFG')==b'XFV1\x00', 'Removing favourite did not persist')
             guest.key('ctrl-q');until(lambda: f'Scheduler: exit pid={pid} code=0' in log()[start:], 'Cold-boot Files did not close')

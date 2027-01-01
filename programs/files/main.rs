@@ -12,13 +12,16 @@ use xinyi::{
     directory::{self, Listing},
     file_clipboard::{self, Selection as FileClip},
     gui, key,
+    widgets::{Rect, TextInput},
     window::{self, Draw},
 };
 
 // None is the file list. Command IDs match the painted toolbar and footer.
-const TAB_ORDER: [Option<usize>; 13] = [
+const SIDEBAR_WIDTH: u32 = 112;
+const SIDEBAR_FOCUS: usize = 21;
+const TAB_ORDER: [Option<usize>; 14] = [
     None, Some(0), Some(1), Some(2), Some(3), Some(5), Some(8), Some(20),
-    Some(15), Some(16), Some(18), Some(6), Some(7),
+    Some(15), Some(16), Some(18), Some(6), Some(7), Some(SIDEBAR_FOCUS),
 ];
 
 struct Files {
@@ -35,6 +38,10 @@ struct Files {
     width: u32,
     height: u32,
     list: Listing,
+    drives: Listing,
+    drive_focus: usize,
+    drive_first: usize,
+    drive_press: Option<usize>,
     sort: Sort,
     cached: usize,
     history: History,
@@ -46,6 +53,8 @@ struct Files {
     selection: Selection,
     path: [u8; 105],
     length: usize,
+    editing_address: bool,
+    address_input: TextInput<107>,
     volume: u32,
     status: &'static [u8],
     mode: u8,
@@ -73,6 +82,7 @@ fn error(n: i32) -> &'static [u8] {
         -8 => xinyi::gui::report(2,b"Invalid app folder. Check its executable and matching .APP manifest."),
         -13 => xinyi::gui::report(2,b"Read-only item or folder."),
         -17 => xinyi::gui::report(1,b"That name already exists."),
+        -19 => xinyi::gui::report(2,b"Drive is no longer available."),
         -20 => xinyi::gui::report(2,b"Not a folder."),
         -21 => xinyi::gui::report(2,b"Expected a regular file."),
         -22 => xinyi::gui::report(2,b"Invalid 8.3 path, or destination is inside the source."),
@@ -88,7 +98,7 @@ fn error(n: i32) -> &'static [u8] {
 }
 impl Files {
     fn command_enabled(&self,n:usize)->bool {
-        match n {0=>self.length>1,1=>self.selection.count==1,15=>self.history.target(false).is_some(),16=>self.history.target(true).is_some(),6=>self.offset>0,7=>self.offset as u32+(self.page() as u32)<self.list.total,_=>true}
+        match n {0=>self.length>self.drive_location(&self.path[..self.length]).0,1=>self.selection.count==1,15=>self.history.target(false).is_some(),16=>self.history.target(true).is_some(),6=>self.offset>0,7=>self.offset as u32+(self.page() as u32)<self.list.total,_=>true}
     }
     fn command_button(&self,w:u32,r:chrome::Rect,n:usize,label:&[u8]) {
         let enabled=self.command_enabled(n);let hot=enabled&&self.toolbar_hot==Some(n);
@@ -111,7 +121,7 @@ impl Files {
         }
     }
     fn page(&self) -> u16 {
-        self.view.layout(self.width,self.height).3.max(1)
+        self.view.layout(self.width - SIDEBAR_WIDTH,self.height).3.max(1)
     }
     fn resize(&mut self, w: u32, e: window::Event) {
         if window::resize(w, e) == 0 {
@@ -119,13 +129,94 @@ impl Files {
             self.name_end = self.name_end.min(self.width - 200);
             self.type_end = self.type_end.min(self.width - 104).max(self.name_end + 80);
             self.height = e.y as u32;
+            self.drive_first = self.drive_first.min(self.drive_max_scroll());
             self.menu = None;
             self.hover = None;
             self.last = usize::MAX;
             self.refresh();
         }
     }
-    fn item_at(&self,x:i32,y:i32)->Option<usize> {self.view.hit(self.width,self.height,x,y,self.rows())}
+    fn item_at(&self,x:i32,y:i32)->Option<usize> {
+        self.view.hit(self.width - SIDEBAR_WIDTH, self.height, x - SIDEBAR_WIDTH as i32, y, self.rows())
+    }
+    fn cell(&self, index: usize) -> (u32, u32, u32, u32) {
+        let (x, y, w, h) = self.view.cell(self.width - SIDEBAR_WIDTH, self.height, index);
+        (x + SIDEBAR_WIDTH, y, w, h)
+    }
+    fn refresh_drives(&mut self) {
+        self.drives = Listing::new();
+        self.drive_press = None;
+        if directory::list_volumes(&mut self.drives) < 0 {
+            self.drives = Listing::new();
+        }
+        self.drives.count = self.drives.count.min(u32::from(b'Z' - b'A'));
+        self.drive_focus = self.drive_focus.min(self.drives.count as usize);
+        self.drive_first = self.drive_first.min(self.drive_max_scroll());
+    }
+    fn drive_visible_rows(&self) -> usize {
+        ((self.height - 112) / 16) as usize
+    }
+    fn drive_max_scroll(&self) -> usize {
+        (self.drives.count as usize + 1).saturating_sub(self.drive_visible_rows())
+    }
+    fn reveal_drive_focus(&mut self) {
+        let last = self.drive_first + self.drive_visible_rows() - 1;
+        if self.drive_focus < self.drive_first || self.drive_focus > last {
+            self.drive_first = self.drive_focus.min(self.drive_max_scroll());
+        }
+    }
+    fn drive_at(&self, x: i32, y: i32) -> Option<usize> {
+        if !(0..SIDEBAR_WIDTH as i32).contains(&x) || !(80..self.height as i32-32).contains(&y) {
+            return None;
+        }
+        let row = self.drive_first + ((y - 80) / 16) as usize;
+        (row <= self.drives.count as usize).then_some(row)
+    }
+    fn drive_path(&self, row: usize, path: &mut [u8; 21]) -> usize {
+        path[0] = b'/';
+        if row == 0 { return 1; }
+        let entry = self.drives.entries[row - 1];
+        let len = entry.length as usize;
+        path[..9].copy_from_slice(b"/VOLUMES/");
+        path[9..9 + len].copy_from_slice(&entry.name[..len]);
+        9 + len
+    }
+    fn open_drive(&mut self, row: usize) {
+        let mut path = [0; 21];
+        let len = self.drive_path(row, &mut path);
+        self.navigate(&path[..len]);
+    }
+    fn drive_location(&self, path: &[u8]) -> (usize, u8) {
+        let Some(relative) = path.strip_prefix(b"/VOLUMES/") else { return (1, b'A'); };
+        let name = relative.split(|&byte| byte == b'/').next().unwrap_or_default();
+        self.drives.entries[..self.drives.count as usize].iter()
+            .position(|drive| &drive.name[..drive.length as usize] == name)
+            .map_or((1, b'A'), |index|
+                (9 + name.len(), self.drives.entries[index].drive_letter(b'B' + index as u8)))
+    }
+    fn address(&self, path: &[u8], output: &mut [u8; 107]) -> usize {
+        let (root, letter) = self.drive_location(path);
+        output[0] = letter;
+        output[1] = b':';
+        output[2] = b'\\';
+        let tail = path.get(root + usize::from(root > 1)..).unwrap_or_default();
+        for (out, &byte) in output[3..].iter_mut().zip(tail) {
+            *out = if byte == b'/' { b'\\' } else { byte };
+        }
+        3 + tail.len()
+    }
+    fn address_rect(&self) -> Rect {
+        Rect::new(216, 36, self.width as i32 - 224, 24)
+    }
+    fn begin_address_edit(&mut self) {
+        let mut path = [0; 107];
+        let len = self.address(&self.path[..self.length], &mut path);
+        self.address_input.set(&path[..len]);
+        self.address_input.anchor = Some(0);
+        self.editing_address = true;
+        self.command_focus = None;
+        self.last = usize::MAX;
+    }
     fn set_view(&mut self,view:View) {
         self.view=view;self.menu=None;self.press=None;self.column_drag=None;self.last=usize::MAX;
         self.offset=self.selection.focus.unwrap_or(self.offset)/self.page()*self.page();
@@ -185,11 +276,14 @@ impl Files {
         if self.volume != 0 && self.volume != volume {
             self.history = History::new();
             self.selection.clear();
+            self.refresh_drives();
         }
+        let n = xinyi::working_directory(&mut self.path);
+        self.length = n.max(0) as usize;
         let mut n = if self.sort.column == 0 {
             if self.cached != 0 { xinyi::syscall(87, 0x40100000, 0, 0); }
             self.cached = 0;
-            directory::list(b".", self.offset, &mut self.list)
+            directory::list_files(self.offset, &mut self.list)
         } else { self.sorted_page() };
         if n < 0 && self.sort.column != 0 {
             self.sort = Sort::default();
@@ -197,7 +291,7 @@ impl Files {
             xinyi::syscall(87, 0x40100000, 0, 0);
             self.selection.clear();
             self.status = xinyi::gui::report(2,b"Sort unavailable. Showing original disk order; click a heading to retry.");
-            n = directory::list(b".", self.offset, &mut self.list);
+            n = directory::list_files(self.offset, &mut self.list);
         }
         if n < 0 {
             self.list = Listing::new();
@@ -207,8 +301,6 @@ impl Files {
             self.refresh();
             return;
         }
-        let n = xinyi::working_directory(&mut self.path);
-        self.length = n.max(0) as usize;
         if volume != directory::volume() {
             self.volume = 0;
             self.list = Listing::new();
@@ -221,7 +313,7 @@ impl Files {
     }
     fn sorted_page(&mut self) -> i32 {
         let mut page = Listing::new();
-        let result = directory::list(b".", 0, &mut page);
+        let result = directory::list_files(0, &mut page);
         if result < 0 { return result; }
         let total = page.total as usize;
         let bytes = match total.checked_mul(core::mem::size_of::<directory::Entry>()) {
@@ -235,7 +327,7 @@ impl Files {
         let mut at = 0;
         while at < total {
             if at != 0 {
-                let n = directory::list(b".", at as u16, &mut page);
+                let n = directory::list_files(at as u16, &mut page);
                 if n < 0 { return n; }
             }
             if page.total as usize != total || page.count == 0 || page.count as usize > total - at { return -116; }
@@ -255,7 +347,7 @@ impl Files {
         0
     }
     fn read_selection_page(&self, offset: u16, page: &mut Listing) -> i32 {
-        if self.sort.column == 0 { return directory::list(b".", offset, page); }
+        if self.sort.column == 0 { return directory::list_files(offset, page); }
         let start = (offset as usize).min(self.cached);
         let count = (self.cached - start).min(32);
         *page = Listing::new();
@@ -286,10 +378,12 @@ impl Files {
         self.refresh();
     }
     fn navigate(&mut self, name: &[u8]) {
+        if name == b".." && !self.command_enabled(0) { return; }
         let n = directory::cd(name);
         if n < 0 {
             self.status = error(n);
         } else {
+            self.editing_address = false;
             self.offset = 0;
             self.selection.clear();
             self.status = b"Folder opened.";
@@ -685,6 +779,7 @@ impl Files {
             }
             5 => {
                 self.selection.clear();
+                self.refresh_drives();
                 self.refresh();
             }
             6 => {
@@ -863,8 +958,35 @@ impl Files {
             }
             return false;
         }
+        if self.editing_address {
+            match code {
+                27 => self.editing_address = false,
+                9 => {
+                    self.editing_address = false;
+                    self.move_focus(event & key::SHIFT != 0);
+                }
+                10 if self.address_input.len > 0 => {
+                    let path = self.address_input.bytes;
+                    self.navigate(&path[..self.address_input.len]);
+                }
+                10 => self.status = gui::report(1, b"Enter a folder path."),
+                76 | 108 if ctrl => {
+                    self.address_input.cursor = self.address_input.len;
+                    self.address_input.anchor = Some(0);
+                }
+                67 | 99 | 88 | 120 if ctrl => {
+                    let (start, end) = self.address_input.range();
+                    if start < end {
+                        let copied = xinyi::clipboard_set(&self.address_input.bytes[start..end]);
+                        if copied >= 0 && matches!(code, 88 | 120) { self.address_input.insert(b""); }
+                    }
+                }
+                _ => { gui::edit_key(&mut self.address_input, event); }
+            }
+            return false;
+        }
         if event & key::ALT != 0 {
-            match code { key::LEFT => self.history_go(false), key::RIGHT => self.history_go(true), 10 => { self.action(17); }, _ => () }
+            match code { key::UP => self.navigate(b".."), key::LEFT => self.history_go(false), key::RIGHT => self.history_go(true), 10 => { self.action(17); }, _ => () }
             return false;
         }
         if code == 9 && !ctrl {
@@ -880,7 +1002,8 @@ impl Files {
                 66 | 98 => {self.action(18);return false;},
                 48 => { self.sort = Sort::default(); self.selection.clear(); self.offset = 0; self.refresh(); return false; },
                 81 | 113 => return true,
-                78 | 110 => return self.action(2),
+                76 | 108 => { self.begin_address_edit(); return false; }
+                78 | 110 => return self.action(if event & key::SHIFT != 0 { 3 } else { 2 }),
                 67 | 99 => return self.action(10),
                 88 | 120 => return self.action(11),
                 86 | 118 => return self.action(12),
@@ -901,6 +1024,19 @@ impl Files {
                 }
                 _ => (),
             }
+        }
+        if self.command_focus == Some(SIDEBAR_FOCUS) && !ctrl {
+            match code {
+                key::UP => self.drive_focus = self.drive_focus.saturating_sub(1),
+                key::DOWN => self.drive_focus = (self.drive_focus + 1).min(self.drives.count as usize),
+                key::HOME => self.drive_focus = 0,
+                key::END => self.drive_focus = self.drives.count as usize,
+                10 | 32 => self.open_drive(self.drive_focus),
+                27 | key::RIGHT => self.command_focus = None,
+                _ => return false,
+            }
+            self.reveal_drive_focus();
+            return false;
         }
         if let Some(command) = self.command_focus {
             match code {
@@ -923,7 +1059,7 @@ impl Files {
             key::UP | key::DOWN | key::LEFT | key::RIGHT | key::HOME | key::END => {
                 if self.rows() > 0 {
                     let old = self.selection.focus.unwrap_or(self.offset);
-                    let columns=self.view.layout(self.width,self.height).0 as u16;
+                    let columns=self.view.layout(self.width-SIDEBAR_WIDTH,self.height).0 as u16;
                     let index = match code {
                         key::UP => old.saturating_sub(columns),
                         key::LEFT => old.saturating_sub(1),
@@ -960,8 +1096,7 @@ impl Files {
                 self.action(7);
             }
             key::F5 => {
-                self.selection.clear();
-                self.refresh();
+                self.action(5);
             }
             _ => (),
         }
@@ -1004,6 +1139,10 @@ impl Files {
         }
         if self.column_drag.is_some() && event.buttons & 1 == 0 { self.column_drag = None; return true; }
         if event.buttons & 1 == 0 && previous & 1 != 0 {
+            if let Some(row) = self.drive_press.take() {
+                if self.drive_at(event.x, event.y) == Some(row) { self.open_drive(row); }
+                return true;
+            }
             if let Some((_, _, row, mods, selected)) = self.press.take() {
                 if !self.dragging && mods & key::SHIFT == 0 && row < self.rows() {
                     if mods & key::CTRL == 0 {
@@ -1055,7 +1194,7 @@ impl Files {
         if self.mode != 0 { return false; }
         if let Some(column) = self.column_drag {
             if event.buttons & 1 == 0 { self.column_drag = None; }
-            else if column == 1 { self.name_end = (event.x.max(120) as u32).min(self.type_end - 80); }
+            else if column == 1 { self.name_end = (event.x.max((SIDEBAR_WIDTH + 112) as i32) as u32).min(self.type_end - 80); }
             else { self.type_end = (event.x.max((self.name_end + 80) as i32) as u32).min(self.width - 104); }
             return true;
         }
@@ -1077,10 +1216,19 @@ impl Files {
                 return changed;
             }
         }
+        if left && self.address_rect().contains(event.x, event.y) {
+            if !self.editing_address { self.begin_address_edit(); }
+            return true;
+        }
+        if left || right { self.editing_address = false; }
         let row = self.item_at(event.x,event.y);
         let focus_changed = (left || right) && self.command_focus.is_some();
         if left || right {
             self.command_focus = None;
+        }
+        if (64..self.height as i32-32).contains(&event.y) && event.x < SIDEBAR_WIDTH as i32 {
+            if left { self.drive_press = self.drive_at(event.x, event.y); }
+            return left || right || focus_changed;
         }
         if right {
             if let Some(row) = row {
@@ -1144,20 +1292,56 @@ impl Files {
         for (i,(n,label)) in chrome::PRIMARY.iter().enumerate() {self.command_button(w,chrome::primary(self.width,i),*n,label);}
         for (i,(n,label)) in chrome::NAV.iter().enumerate() {self.command_button(w,chrome::nav(i),*n,label);}
         let budget=((self.width-232)/8).min(96) as usize;
-        window::draw(w,&[Draw::rect(216,36,self.width-224,24,0xffffff),Draw::text(224,40,0x20384d,&self.path[self.length.saturating_sub(budget)..self.length]),Draw::rect(216,59,self.width-224,1,0xc6d3dc)]);
+        let mut address = [0; 107];
+        let address_len = self.address(&self.path[..self.length], &mut address);
+        if self.editing_address {
+            gui::text_input(w, self.address_rect(), &self.address_input, true);
+        } else {
+            window::draw(w,&[Draw::rect(216,36,self.width-224,24,0xffffff),Draw::text(224,40,0x20384d,&address[address_len.saturating_sub(budget)..address_len]),Draw::rect(216,59,self.width-224,1,0xc6d3dc)]);
+        }
+        window::draw(w, &[
+            Draw::rect(0, 64, SIDEBAR_WIDTH, self.height - 96, 0xeaf0f4),
+            Draw::rect(SIDEBAR_WIDTH - 1, 64, 1, self.height - 96, 0xc6d3dc),
+            Draw::text(8, 64, 0x20384d, b"Drives"),
+        ]);
+        let current_letter = address[0];
+        let last = (self.drive_first + self.drive_visible_rows()).min(self.drives.count as usize + 1);
+        for row in self.drive_first..last {
+            let mut path = [0; 21];
+            let len = self.drive_path(row, &mut path);
+            let letter = if row == 0 { b'A' } else {
+                self.drives.entries[row - 1].drive_letter(b'A' + row as u8)
+            };
+            let selected = current_letter == letter;
+            let y = 80 + (row - self.drive_first) as u32 * 16;
+            let mut label = *b"A: System";
+            if row != 0 {
+                label[0] = letter;
+                label[3..].copy_from_slice(if directory::is_usb_path(&path[..len]) { b"USB   " } else { b"Drive " });
+            }
+            window::draw(w, &[
+                Draw::rect(4, y, SIDEBAR_WIDTH - 8, 16, if selected { 0xd2e7ed } else { 0xeaf0f4 }),
+                Draw::rect(9, y + 4, 12, 9, 0x56798d),
+                Draw::rect(11, y + 9, 2, 2, 0xd9eef0),
+                Draw::text(28, y, 0x20384d, &label),
+            ]);
+            if self.command_focus == Some(SIDEBAR_FOCUS) && self.drive_focus == row {
+                gui::outline(w, xinyi::widgets::Rect::new(4, y as i32, SIDEBAR_WIDTH as i32 - 8, 16), 0x367c85);
+            }
+        }
         window::draw(
             w,
             &[
-                Draw::text(8, 64, 0, if self.sort.column == 1 { if self.sort.descending { b"Name -" } else { b"Name +" } } else { b"Name" }),
+                Draw::text(SIDEBAR_WIDTH + 8, 64, 0, if self.sort.column == 1 { if self.sort.descending { b"Name -" } else { b"Name +" } } else { b"Name" }),
                 Draw::text(self.name_end + 8, 64, 0, if self.sort.column == 2 { if self.sort.descending { b"Type -" } else { b"Type +" } } else { b"Type" }),
                 Draw::text(self.type_end + 8, 64, 0, if self.sort.column == 3 { if self.sort.descending { b"Bytes -" } else { b"Bytes +" } } else { b"Bytes" }),
                 Draw::rect(self.name_end, 64, 1, 16, 0x808080),
                 Draw::rect(self.type_end, 64, 1, 16, 0x808080),
-                Draw::rect(8, 80, self.width - 16, self.height - 112, 0xffffff),
+                Draw::rect(SIDEBAR_WIDTH + 8, 80, self.width - SIDEBAR_WIDTH - 16, self.height - 112, 0xffffff),
             ],
         );
         if self.view != View::Details {
-            window::draw(w,&[Draw::rect(0,64,self.width,16,0xf4f4f4),Draw::text(8,64,0,if self.view==View::Icons {b"Icons | Ctrl+1 Details | Ctrl+2 Compact | Ctrl+3 Icons"}else{b"Compact | Ctrl+1 Details | Ctrl+2 Compact | Ctrl+3 Icons"})]);
+            window::draw(w,&[Draw::rect(SIDEBAR_WIDTH,64,self.width-SIDEBAR_WIDTH,16,0xf4f4f4),Draw::text(SIDEBAR_WIDTH+8,64,0,if self.view==View::Icons {b"Icons | Ctrl+1 Details | Ctrl+2 Compact | Ctrl+3 Icons"}else{b"Compact | Ctrl+1 Details | Ctrl+2 Compact | Ctrl+3 Icons"})]);
         }
         for i in 0..self.rows() {
             let e = self.list.entries[i];
@@ -1169,7 +1353,7 @@ impl Files {
                 (0xffffff, 0)
             };
             if self.view != View::Details {
-                let (x,y,cw,ch)=self.view.cell(self.width,self.height,i);
+                let (x,y,cw,ch)=self.cell(i);
                 window::draw(w,&[Draw::rect(x,y,cw,ch,bg)]);
                 let (ix,iy,iw,ih)=if self.view==View::Icons {(x+cw/2-14,y+8,28,28)}else{(x+4,y+5,12,14)};
                 let folder=e.flags&1!=0;
@@ -1192,8 +1376,8 @@ impl Files {
             window::draw(
                 w,
                 &[
-                    Draw::rect(8, y, self.width - 16, 16, bg),
-                    Draw::text(8, y, fg, name),
+                    Draw::rect(SIDEBAR_WIDTH + 8, y, self.width - SIDEBAR_WIDTH - 16, 16, bg),
+                    Draw::text(SIDEBAR_WIDTH + 8, y, fg, name),
                     Draw::text(
                         self.name_end + 8,
                         y,
@@ -1205,7 +1389,7 @@ impl Files {
             );
         }
         if let Some(row) = self.drop_row {
-            let (x,y,cw,ch) = self.view.cell(self.width,self.height,row);
+            let (x,y,cw,ch) = self.cell(row);
             window::draw(
                 w,
                 &[
@@ -1214,8 +1398,8 @@ impl Files {
                 ],
             );
         }
-        if self.mode == 0 && self.command_focus.is_none() {
-            gui::outline(w, xinyi::widgets::Rect::new(7, 79, self.width as i32 - 14, self.height as i32 - 110), 0x367c85);
+        if self.mode == 0 && self.command_focus.is_none() && !self.editing_address {
+            gui::outline(w, xinyi::widgets::Rect::new(SIDEBAR_WIDTH as i32 + 7, 79, (self.width - SIDEBAR_WIDTH) as i32 - 14, self.height as i32 - 110), 0x367c85);
         }
         let hint = match self.mode {
             1 => b"New file (8.3): " as &[u8],
@@ -1334,7 +1518,9 @@ impl Files {
             if self.favorites.count==0 {window::draw(w,&[Draw::text(40,152,0,b"No favourites yet. Close Places and press Ctrl+D.")]);}
             for i in 0..self.favorites.count {
                 let n=self.favorites.lengths[i] as usize;let selected=i==self.favorite_focus;
-                window::draw(w,&[Draw::rect(32,144+i as u32*22,self.width-64,22,if selected {0x2b5268}else{0xffffff}),Draw::text(40,147+i as u32*22,if selected {0xffffff}else{0},&self.favorites.paths[i][n.saturating_sub(68)..n])]);
+                let mut favorite = [0; 107];
+                let len = self.address(&self.favorites.paths[i][..n], &mut favorite);
+                window::draw(w,&[Draw::rect(32,144+i as u32*22,self.width-64,22,if selected {0x2b5268}else{0xffffff}),Draw::text(40,147+i as u32*22,if selected {0xffffff}else{0},&favorite[len.saturating_sub(68)..len])]);
             }
         }
         if self.mode == 8 {
@@ -1350,8 +1536,8 @@ impl Files {
                 Draw::text(40, 184, 0, if self.selection.flags[0] & 1 != 0 { b"Folder" } else { b"File size (bytes):" }),
                 Draw::text(208, 184, 0, if self.selection.flags[0] & 1 != 0 { b"Not calculated" } else { &digits[start..] }),
                 Draw::text(40, 216, 0, b"Location:"),
-                Draw::text(40, 240, 0, &self.path[..self.length.min(68)]),
-                Draw::text(40, 256, 0, &self.path[self.length.min(68)..self.length]),
+                Draw::text(40, 240, 0, &address[..address_len.min(68)]),
+                Draw::text(40, 256, 0, &address[address_len.min(68)..address_len]),
                 Draw::text(40, 296, 0, b"Enter / Escape / click to close"),
             ]);
         }
@@ -1369,12 +1555,15 @@ fn main() -> u32 {
         width: 640,
         height: 400,
         list: Listing::new(),
+        drives: Listing::new(), drive_focus: 0, drive_first: 0, drive_press: None,
         sort: Sort::default(), cached: 0, history: History::new(),
         name_end: 320, type_end: 536, column_drag: None, property: None,
         offset: 0,
         selection: Selection::new(),
         path: [0; 105],
         length: 0,
+        editing_address: false,
+        address_input: TextInput::new(),
         volume: 0,
         status: b"Ctrl/Shift selects multiple items. Right-click for actions.",
         mode: 0,
@@ -1415,6 +1604,7 @@ fn main() -> u32 {
             }
         }
     }
+    app.refresh_drives();
     app.refresh();
     app.history.record(&app.path[..app.length]);
     if app.rows() > 0 {
@@ -1453,12 +1643,44 @@ fn main() -> u32 {
                 app.refresh();
                 true
             }
+            window::VOLUMES_CHANGED => {
+                app.editing_address = false;
+                app.refresh_drives();
+                let path = &app.path[..app.length];
+                if e.code == 0 && directory::is_usb_path(path) && self::Files::drive_location(&app, path).0 == 1 {
+                    let _ = directory::cd(b"/");
+                }
+                if e.code == 0 && app.mode == 5 && (0..app.pending.count as usize).any(|i| {
+                    let path = &app.pending.paths[i][..app.pending.lengths[i] as usize];
+                    directory::is_usb_path(path) && app.drive_location(path).0 == 1
+                }) {
+                    app.mode = 0;
+                    app.pending = FileClip::new();
+                    app.finish_drop();
+                }
+                app.offset = 0;
+                app.selection.clear();
+                app.refresh();
+                true
+            }
             window::RESIZE => {
                 app.resize(w, e);
                 true
             }
             window::CLOSE => return 0,
-            window::SCROLL=>{if app.mode==0 {let delta=(e.code as i32).clamp(-8,8)*3;app.offset=(app.offset as i32+delta).clamp(0,app.list.total.saturating_sub(app.page() as u32) as i32) as u16;app.refresh();}true},
+            window::SCROLL => {
+                if app.mode == 0 {
+                    let delta = (e.code as i32).clamp(-8, 8) * 3;
+                    if e.x < SIDEBAR_WIDTH as i32 && (64..app.height as i32 - 32).contains(&e.y) {
+                        app.drive_first = (app.drive_first as i32 + delta).clamp(0, app.drive_max_scroll() as i32) as usize;
+                        app.drive_press = None;
+                    } else {
+                        app.offset = (app.offset as i32 + delta).clamp(0, app.list.total.saturating_sub(app.page() as u32) as i32) as u16;
+                        app.refresh();
+                    }
+                }
+                true
+            },
             window::KEY => {
                 if app.key(e.code) {
                     return 0;
@@ -1466,6 +1688,7 @@ fn main() -> u32 {
                 true
             }
             window::RESET => {
+                app.drive_press = None;
                 buttons = e.buttons;for b in &mut app.review_buttons{b.reset(e.buttons);}
                 app.menu = None;
                 app.press = None;
