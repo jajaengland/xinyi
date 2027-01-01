@@ -15,7 +15,7 @@ impl Notice {
   if !self.active{return Some(e);}let mut accept=false;
   match e.kind {api::KEY=>accept=matches!(e.code as u16,10|27|32),api::CLOSE=>accept=true,
    api::POINTER=>{let inside=Self::button(width,height).contains(e.x,e.y);if e.buttons&1!=0&&self.buttons&1==0{self.pressed=inside;}accept=e.buttons&1==0&&self.buttons&1!=0&&self.pressed&&inside;self.buttons=e.buttons;},
-   api::RESET=>{self.buttons=e.buttons;self.pressed=false;return Some(e);},api::RESIZE|api::DRAG_END=>return Some(e),_=>()}
+   api::RESET=>{self.buttons=e.buttons;self.pressed=false;return Some(e);},api::RESIZE|api::DRAG_END|api::VOLUMES_CHANGED=>return Some(e),_=>()}
   if accept {if self.end(width,height)<self.len&&!matches!(e.code as u16,27)&&e.kind!=api::CLOSE{self.offset=self.end(width,height);self.pressed=false;}else{self.active=false;return Some(api::Event{kind:api::RESET,buttons:e.buttons,..api::Event::default()});}}None
  }
  pub fn paint(&self,c:&mut crate::canvas::Canvas<'_>,client:Rect){

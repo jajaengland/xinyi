@@ -56,12 +56,13 @@ pub fn syscall(cs: u32, op: u32, pointer: u32, size: u32) -> u32 {
             return crate::files_api::error(e);
         }
     }
+    if get() == t { return 0; }
     unsafe {
         CURRENT = t;
         core::arch::asm!("sti", options(nostack));
     }
     if crate::multitask::active() {
-        crate::multi_window::redraw();
+        crate::multi_window::invalidate();
     } else {
         crate::window_api::redraw();
     }

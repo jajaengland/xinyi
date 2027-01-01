@@ -12,6 +12,8 @@ enum Capture {
     Resize,
 }
 #[derive(Clone, Copy)]
+enum Placement { Normal, Maximized, Snapped }
+#[derive(Clone, Copy)]
 pub struct State {
     pub window: Window,
     pub x: i32,
@@ -25,7 +27,8 @@ pub struct State {
     capture: Option<Capture>,
     offset: (i32, i32),
     maximized: Option<(Rect, i32, i32)>,
-    placement: Option<(Rect, bool)>,
+    snapped: Option<Rect>,
+    placement: Option<(Rect, Placement)>,
     title_click: Option<(u32, i32, i32)>,
     press_at: (i32, i32),
     dragged: bool,
@@ -53,6 +56,7 @@ impl State {
             capture: None,
             offset: (0, 0),
             maximized: None,
+            snapped: None,
             placement: None,
             title_click: None,
             press_at: (0, 0),
@@ -105,16 +109,24 @@ impl State {
         if self.is_maximized() { title.h = 22; }
         title
     }
-    pub fn maximize_button(&self) -> Rect {
-        let mut r = self.window.close();
-        r.x -= 24;
-        r
+    // Desktop buttons occupy the full title strip, including in compact mode.
+    // Standalone foreground windows retain their single right-hand close box.
+    pub fn close_button(&self) -> Rect {
+        if self.minimizable { Rect { w: 24, ..self.title() } } else { self.window.close() }
     }
     pub fn minimize_button(&self) -> Rect {
-        let mut r = self.window.minimize();
-        if self.limits.is_some() {
+        let mut r = self.close_button();
+        r.x += r.w;
+        r
+    }
+    pub fn maximize_button(&self) -> Rect {
+        if !self.minimizable {
+            let mut r = self.window.close();
             r.x -= 24;
+            return r;
         }
+        let mut r = self.minimize_button();
+        r.x += r.w;
         r
     }
     pub fn maximize_pressed(&self) -> bool {
@@ -144,7 +156,7 @@ impl State {
                 h.min(usable_height),
             )
         };
-        self.placement = Some((target, maximize));
+        self.placement = Some((target, if maximize { Placement::Maximized } else { Placement::Normal }));
         Some(api::Event {
             kind: api::RESIZE,
             x: w,
@@ -152,16 +164,38 @@ impl State {
             ..api::Event::default()
         })
     }
+    pub fn shortcut_placement(&mut self, direction: u16) -> Option<api::Event> {
+        let (min_w, min_h, max_w, max_h) = self.limits?;
+        if direction == 0x100 {
+            return if self.is_maximized() { None } else { self.toggle_maximize() };
+        }
+        if direction == 0x101 && self.is_maximized() { return self.toggle_maximize(); }
+        let (rect, placement) = if direction == 0x101 {
+            (self.snapped?, Placement::Normal)
+        } else {
+            let area = self.work_area;
+            let half = area.w / 2;
+            let w = ((half - 16) / 8 * 8).min(max_w);
+            let h = ((area.h - 38) / 16 * 16).min(max_h);
+            if w < min_w || h < min_h { return None; }
+            (Rect {
+                x: if direction == 0x102 { area.x } else { area.x + area.w - w - 16 },
+                y: area.y, w: w + 16, h: h + 38,
+            }, Placement::Snapped)
+        };
+        self.placement = Some((rect, placement));
+        Some(api::Event { kind: api::RESIZE, x: rect.w - 16, y: rect.h - 38, ..api::Event::default() })
+    }
     /// Publish placement only after the app accepts and surface allocation succeeds.
     pub fn resized(&mut self, w: i32, h: i32) {
-        if let Some((rect, maximize)) = self.placement.take() {
-            self.maximized = if maximize {
-                Some((self.window.rect, w, h))
-            } else {
-                None
-            };
+        if let Some((rect, placement)) = self.placement.take() {
+            let normal = self.maximized.map(|(normal, _, _)| normal)
+                .or(self.snapped).unwrap_or(self.window.rect);
+            self.maximized = matches!(placement, Placement::Maximized).then_some((normal, w, h));
+            self.snapped = matches!(placement, Placement::Snapped).then_some(normal);
             self.window.rect = rect;
         } else {
+            self.snapped = None;
             self.window.rect.w = w + 16;
             self.window.rect.h = h + 38;
         }
@@ -186,7 +220,7 @@ impl State {
         self.capture == Some(Capture::Minimize) && self.minimize_button().contains(self.x, self.y)
     }
     pub fn close_pressed(&self) -> bool {
-        self.capture == Some(Capture::Close) && self.window.close().contains(self.x, self.y)
+        self.capture == Some(Capture::Close) && self.close_button().contains(self.x, self.y)
     }
     pub fn update(&mut self, input: mouse_packet::Event) -> (bool, Option<api::Event>) {
         self.update_at(input, 0)
@@ -196,6 +230,19 @@ impl State {
         input: mouse_packet::Event,
         now: u32,
     ) -> (bool, Option<api::Event>) {
+        self.update_with_drag_preview(input, now, false)
+    }
+
+    pub fn update_with_drag_preview(
+        &mut self,
+        input: mouse_packet::Event,
+        now: u32,
+        outline: bool,
+    ) -> (bool, Option<api::Event>) {
+        self.update_with_move(input, now, outline, false)
+    }
+    pub fn update_with_move(&mut self, input: mouse_packet::Event, now: u32, outline: bool, alt: bool)
+        -> (bool, Option<api::Event>) {
         let old = (
             self.window,
             self.focused,
@@ -225,7 +272,10 @@ impl State {
         }
         if pressed & 1 != 0 {
             self.focused = self.window.rect.contains(self.x, self.y);
-            self.capture = if self.window.close().contains(self.x, self.y) {
+            self.capture = if alt && self.client().contains(self.x, self.y)
+                && !self.is_maximized() && self.placement.is_none() {
+                Some(Capture::Title)
+            } else if self.close_button().contains(self.x, self.y) {
                 Some(Capture::Close)
             } else if self.limits.is_some() && self.maximize_button().contains(self.x, self.y) {
                 Some(Capture::Maximize)
@@ -256,9 +306,15 @@ impl State {
                 self.dragged |=
                     (self.x - self.press_at.0).abs() > 4 || (self.y - self.press_at.1).abs() > 4;
                 if self.dragged && !self.is_maximized() && self.placement.is_none() {
-                    let r = &mut self.window.rect;
+                    let mut r = self.window.rect;
                     r.x = (self.x - self.offset.0).clamp(32 - r.w, self.work_area.x+self.work_area.w-32);
                     r.y = (self.y - self.offset.1).clamp(self.work_area.y,self.work_area.y+self.work_area.h-32);
+                    if outline && released & 1 == 0 {
+                        self.preview = Some(r);
+                    } else {
+                        self.window.rect = r;
+                        self.preview = None;
+                    }
                 }
             }
         }
@@ -321,7 +377,7 @@ impl State {
         let mut event = resize;
         if released & 1 != 0
             && self.capture == Some(Capture::Close)
-            && self.window.close().contains(self.x, self.y)
+            && self.close_button().contains(self.x, self.y)
         {
             event = Some(api::Event {
                 kind: api::CLOSE,

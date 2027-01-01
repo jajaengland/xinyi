@@ -41,7 +41,7 @@ def main():
             def button(down):g.call('input-send-event',{'events':[{'type':'btn','data':{'button':'left','down':down}}]});time.sleep(.10)
             def click(x,y):move(x,y);button(True);button(False)
             def shift(down):g.call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':'shift'}}}]});time.sleep(.08)
-            x=first[3]+24;y=first[4]+34+88;dx=second[3]+second[1]-20;dy=second[4]+34+240
+            x=first[3]+136;y=first[4]+34+88;dx=second[3]+second[1]-20;dy=second[4]+34+240
             # Second Files inherits /SOURCE. Root ends with auto-created DESKTOP; DEST precedes it.
             g.key('backspace');time.sleep(.2);g.key('end');g.key('up');g.key('ret');time.sleep(.3)
             def drag(row,to_x=dx,to_y=dy,cut=False,cancel=False):

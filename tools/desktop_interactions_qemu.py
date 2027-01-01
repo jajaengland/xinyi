@@ -77,7 +77,7 @@ def main():
             g.key('alt-f4');until(terminal_confirmation,'Terminal confirmation again');g.key('y');until(lambda:f'Scheduler: exit pid={terminal}' in log(),'Confirmed Terminal termination')
             terminal=launch('terminal');start=len(log());g.type('run /APPS/FILES/FILES.BIN /DOCS\n');until(lambda:re.search(r'Desktop: terminal launch pid=(\d+) name=/APPS/FILES/FILES.BIN',log()[start:]),'Files launch')
             files=int(re.search(r'Desktop: terminal launch pid=(\d+)',log()[start:])[1]);until(lambda:f'Multiwindow: open pid={files}' in log(),'Files window')
-            _,x,y=window(files);move(x+80,y+140);wheel();until(lambda:text(files,8,80,b'A03.DAT'),'Files wheel rows')
+            _,x,y=window(files);move(x+192,y+140);wheel();until(lambda:text(files,120,80,b'A03.DAT'),'Files wheel rows')
             g.key('end');start=len(log());g.key('ret');notice(files,2,start)
             before=log().count('Desktop: terminal launch pid=');g.key('a');wheel();time.sleep(.1);assert log().count('Desktop: terminal launch pid=')==before
             g.call('screendump',{'filename':str((out/'error-dialog.png').resolve()),'format':'png'})

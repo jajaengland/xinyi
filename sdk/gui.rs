@@ -62,7 +62,7 @@ pub fn text_input<const N: usize>(w: u32, r: Rect, t: &TextInput<N>, focused: bo
             0xffffff,
         )],
     );
-    let cols = ((r.w - 12) / 8) as usize;
+    let cols = (((r.w - 12) / 8) as usize).min(96);
     let start = t.cursor.saturating_sub(cols.saturating_sub(1));
     let end = (start + cols).min(t.len);
     let y = (r.y + (r.h - 16) / 2) as u32;

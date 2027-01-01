@@ -64,7 +64,7 @@ def main():
     x,y=rect(pid);return x+8,y+34
    def tree():return inspect_tree(image,2048)[0]
    def chosen(pid,row):
-    addr,w,h=window(pid);return int.from_bytes(mem(addr+((80+row*16)*w+8)*4,4),'little')==0x2b5268
+    addr,w,h=window(pid);return int.from_bytes(mem(addr+((80+row*16)*w+120)*4,4),'little')==0x2b5268
    def modifier(name,down):g.call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':name}}}]});time.sleep(.08)
    def right(x,y):
     move(x,y)
@@ -85,19 +85,19 @@ def main():
     rx,ry,ow,oh,m=placement(pid);before=changes(pid)
     if double:
      click(rx+110,ry+15);click(rx+110,ry+15)
-    else:click(rx+ow-42,ry+15)
+    else:click(rx+64,ry+15)
     until(lambda:changes(pid)>before,'Maximize/restore acknowledgement')
     return placement(pid)
    note=launch('NOTEPAD');original=placement(note)
    rx,ry,ow,oh,m=original
-   until(lambda:pixel(rx+ow-46,ry+13) in (0xffffff,0xffff),'Maximize icon missing before pointer hover')
+   until(lambda:pixel(rx+58,ry+16)!=pixel(rx+64,ry+16),'Maximize icon missing before pointer hover')
    g.type('a'*100)
    # Chrome button capture cancels if released elsewhere.
-   rx,ry,ow,oh,m=original;before=changes(note);move(rx+ow-42,ry+15);button(True);move(rx+250,ry+50);button(False);assert changes(note)==before,'Cancelled maximize changed window'
+   rx,ry,ow,oh,m=original;before=changes(note);move(rx+64,ry+15);button(True);move(rx+250,ry+50);button(False);assert changes(note)==before,'Cancelled maximize changed window'
    assert toggle(note)==(0,0,800,544,True);assert current(note)[1:]==(792,512)
    # Input uses the centered client, not the full-frame origin.
    click(4+24,28+40);g.type('g');g.key('ctrl-s');g.type('max.txt\n');until(lambda:tree().get('MAX.TXT')==b'aaa'+b'g'+b'a'*97,'Maximized Notepad coordinates/save')
-   click(734,15);until(lambda:f'Multiwindow: minimized pid={note}' in log(),'Maximized minimize');click(*task_button(0));until(lambda:f'Multiwindow: restored pid={note} pos=0,0' in log(),'Maximized taskbar restore')
+   click(40,15);until(lambda:f'Multiwindow: minimized pid={note}' in log(),'Maximized minimize');click(*task_button(0));until(lambda:f'Multiwindow: restored pid={note} pos=0,0' in log(),'Maximized taskbar restore')
    assert toggle(note)==original,'Normal placement was not restored exactly'
    assert toggle(note,True)==(0,0,800,544,True);assert toggle(note,True)==original,'Double-click restore'
    # At maximum client size, toggling placement reuses the existing surface.
@@ -107,7 +107,7 @@ def main():
    g.key('ctrl-q');until(lambda:f'Scheduler: exit pid={note} code=0' in log(),'Notepad close')
    files=launch('FILES');old=placement(files);assert toggle(files)==(0,0,800,544,True);assert current(files)[1:]==(792,512)
    # Row twenty is newly visible in the expanded client.
-   click(4+40,28+80+20*16+8);addr,w,h=current(files);until(lambda:int.from_bytes(mem(addr+((80+20*16)*w+8)*4,4),'little')==0x2b5268,'Maximized Files row input')
+   click(4+152,28+80+20*16+8);addr,w,h=current(files);until(lambda:int.from_bytes(mem(addr+((80+20*16)*w+120)*4,4),'little')==0x2b5268,'Maximized Files row input')
    addr,w,h=current(files)
    until(lambda:int.from_bytes(mem(addr+(16*w+w-16)*4,4),'little')==0xe6edf2,'Files toolbar does not fill expanded width')
    g.call('screendump',{'filename':str(out/'maximize-files.png'),'format':'png'})
@@ -115,7 +115,7 @@ def main():
    assert toggle(files)==(0,0,800,544,True)
    addr,w,h=current(files)
    click(4+w-20,28+16);until(lambda:int.from_bytes(mem(addr+(32*w+w-176)*4,4),'little')==0x94aabb,'Expanded Files More menu hit target')
-   g.key('esc');click(784,12);until(lambda:f'Scheduler: exit pid={files} code=0' in log(),'Expanded Files title close hit target')
+   g.key('esc');click(16,12);until(lambda:f'Scheduler: exit pid={files} code=0' in log(),'Expanded Files title close hit target')
    term=launch('TERMINAL');old=placement(term);g.type('echo normal\n');assert toggle(term)==(0,0,800,544,True);assert current(term)[1:]==(792,512),'Terminal client did not expand with the frame'
    until(lambda:pixel(5,535)==0 and pixel(770,535)==0,'Maximized client must reach within four pixels of the screen edges')
    addr,w,h=current(term)

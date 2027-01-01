@@ -8,6 +8,16 @@
 use window_protocol::{Draw,Event,CLOSE,POINTER,RESET};
 use app_window_ui::State;
 fn at(s:&mut State,x:i32,y:i32,buttons:u8)->(bool,Option<Event>) {s.update(mouse_packet::Event{dx:(x-s.x) as i16,dy:(y-s.y) as i16,buttons,lost:false,wheel:0})}
+#[test]
+fn alt_drag_captures_client_until_release() {
+    let mut s=State::sized(0,320,200,70,50);
+    s.x=150;s.y=150;
+    assert!(s.update_with_move(mouse_packet::Event{buttons:1,..Default::default()},1,false,true).1.is_none());
+    assert!(at(&mut s,180,200,1).1.is_none());
+    assert!(at(&mut s,180,200,0).1.is_none());
+    assert_eq!((s.window.rect.x,s.window.rect.y),(100,100));
+    assert_eq!(at(&mut s,180,200,1).1.unwrap().kind,POINTER);
+}
 #[test] fn draw_bounds_reject_overflow_and_bad_formats() {
     assert!(Draw::rect(639,399,1,1,0xffffff).valid());
     for c in [Draw::rect(u32::MAX,0,2,1,0),Draw::rect(639,399,2,1,0),Draw::rect(0,0,1,1,0x1000000),Draw{kind:2,..Draw::default()},Draw::text(0,385,0,b"a"),Draw::text(633,0,0,b"a")] {assert!(!c.valid());}
@@ -66,7 +76,7 @@ fn at(s:&mut State,x:i32,y:i32,buttons:u8)->(bool,Option<Event>) {s.update(mouse
 }
 
 #[test]fn minimize_is_cancellable_and_restore_keeps_the_window(){
- let mut s=State::new(0);s.minimizable=true;let r=s.window.minimize();
+ let mut s=State::new(0);s.minimizable=true;let r=s.minimize_button();
  at(&mut s,r.x+8,r.y+8,1);at(&mut s,300,400,0);assert!(s.window.visible);
  at(&mut s,r.x+8,r.y+8,1);assert!(at(&mut s,r.x+8,r.y+8,0).1.is_none());assert!(!s.window.visible);
  s.window.rect.x=-500;s.window.rect.y=568;s.restore();assert!(s.window.visible);assert_eq!((s.window.rect.x,s.window.rect.y),(0,156));
@@ -81,9 +91,54 @@ fn at(s:&mut State,x:i32,y:i32,buttons:u8)->(bool,Option<Event>) {s.update(mouse
 #[test]fn lost_mouse_input_cancels_resize_preview(){let mut s=State::sized(0,640,400,0,24);s.limits=Some((640,400,768,528));at(&mut s,650,455,1);at(&mut s,750,550,1);let(_,e)=s.update(mouse_packet::Event{lost:true,buttons:1,..mouse_packet::Event::default()});assert_eq!(e.unwrap().kind,window_protocol::RESET);assert!(s.preview().is_none());assert!(at(&mut s,750,550,0).1.is_none());}
 
 fn timed(s:&mut State,x:i32,y:i32,buttons:u8,tick:u32)->Option<Event>{s.update_at(mouse_packet::Event{dx:(x-s.x) as i16,dy:(y-s.y) as i16,buttons,lost:false,wheel:0},tick).1}
+
+#[test]
+fn outline_drag_moves_only_on_release_and_cancels_on_lost_input() {
+    let mut s = State::new(0);
+    let original = s.window.rect;
+    let x = original.x + 24;
+    let y = original.y + 14;
+    let update = |s: &mut State, x: i32, y: i32, buttons, lost| {
+        s.update_with_drag_preview(mouse_packet::Event {
+            dx: (x-s.x) as i16, dy: (y-s.y) as i16, buttons, lost, wheel: 0,
+        }, 0, true);
+    };
+    update(&mut s, x, y, 1, false);
+    update(&mut s, x+40, y+25, 1, false);
+    let preview = s.preview().unwrap();
+    assert_eq!(s.window.rect, original);
+    assert_eq!((preview.x, preview.y), (original.x+40, original.y+25));
+    update(&mut s, x+40, y+25, 0, false);
+    assert_eq!(s.window.rect, preview);
+    assert!(s.preview().is_none());
+    update(&mut s, x+40, y+25, 1, false);
+    update(&mut s, x+70, y+35, 1, false);
+    assert!(s.preview().is_some());
+    update(&mut s, x+70, y+35, 1, true);
+    assert_eq!(s.window.rect, preview);
+    assert!(s.preview().is_none());
+}
 fn maximize(s:&mut State)->Event{let r=s.maximize_button();timed(s,r.x+8,r.y+8,1,1);timed(s,r.x+8,r.y+8,0,2).unwrap()}
+#[test]
+fn snap_respects_minimum_size_and_restores_original_bounds() {
+    let mut s = State::sized(0, 640, 400, 56, 90);
+    let original = s.window.rect;
+    s.limits = Some((640, 400, 1280, 1024));
+    assert!(s.shortcut_placement(0x102).is_none());
+    s.work_area = desktop_ui::Rect { x: 0, y: 0, w: 1920, h: 1024 };
+    let left = s.shortcut_placement(0x102).unwrap();
+    assert_eq!(s.window.rect, original);
+    s.resized(left.x, left.y);
+    assert_eq!((s.window.rect.x, s.window.rect.w), (0, 960));
+    let right = s.shortcut_placement(0x103).unwrap();
+    s.resized(right.x, right.y);
+    assert_eq!((s.window.rect.x, s.window.rect.w), (960, 960));
+    let restore = s.shortcut_placement(0x101).unwrap();
+    s.resized(restore.x, restore.y);
+    assert_eq!(s.window.rect, original);
+}
 #[test]fn maximize_defers_geometry_and_restores_exact_position_and_size(){
- let mut s=State::sized(0,640,400,-200,150);s.limits=Some((640,400,768,528));s.minimizable=true;let old=s.window.rect;
+ let mut s=State::sized(0,640,400,-40,150);s.limits=Some((640,400,768,528));s.minimizable=true;let old=s.window.rect;
  let e=maximize(&mut s);assert_eq!((e.kind,e.x,e.y),(window_protocol::RESIZE,768,528));assert_eq!(maximize(&mut s),e);assert_eq!(s.window.rect,old);assert!(!s.is_maximized());
  s.resized(e.x,e.y);assert_eq!(s.window.rect,desktop_ui::Rect{x:0,y:24,w:800,h:576});assert_eq!(s.client(),desktop_ui::Rect{x:16,y:52,w:768,h:528});
  // Minimize/taskbar restore keeps the maximized placement and avoids invalid clamp bounds.
