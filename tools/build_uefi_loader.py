@@ -48,7 +48,7 @@ def main():
                    XINYI_EFI_TARGET=str(target),
                    XINYI_EFI_TRANSITION=str(transition))
         subprocess.run(["rustc", "+" + toolchain(), "--edition=2021", "--target", "x86_64-unknown-uefi", "-O",
-                        "-C", "panic=abort", "-C", "link-arg=/debug:none",
+                        "-C", "panic=abort", "-C", "link-arg=/debug:none", f"--remap-path-prefix={ROOT}=/xinyi",
                         *(["--cfg", "safe_video"] if args.safe_video else []),
                         *(["--cfg", "connect_sata"] if args.connect_sata else []),
                         str(loader / "main.rs"), "-o", str(args.output)], env=env, check=True)

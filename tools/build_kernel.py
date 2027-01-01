@@ -1,4 +1,5 @@
 """Build the i686 kernel and bundled apps with the same dated Rust toolchain."""
+import argparse
 import os
 from pathlib import Path
 import subprocess
@@ -23,12 +24,34 @@ def toolchain():
     return PIN
 
 
-def build():
+def source_flags(sysroot):
+    # Keep useful panic locations without leaking the builder's home or checkout.
+    return [f'--remap-path-prefix={ROOT}=/xinyi',
+            f'--remap-path-prefix={sysroot}=/rust']
+
+
+def cargo_environment(sysroot):
+    env = os.environ.copy()
+    # Cargo splits RUSTFLAGS on whitespace. Encoded flags preserve spaces in paths.
+    encoded = env.get('CARGO_ENCODED_RUSTFLAGS')
+    flags = encoded.split('\x1f') if encoded else env.get('RUSTFLAGS', '').split()
+    for flag in source_flags(sysroot):
+        if flag not in flags:
+            flags.append(flag)
+    env['CARGO_ENCODED_RUSTFLAGS'] = '\x1f'.join(flags)
+    return env
+
+
+def build(live=False):
     selected = toolchain()
-    env = dict(os.environ, XINYI_RUST_TOOLCHAIN=selected, PYTHON=sys.executable)
+    sysroot = subprocess.check_output(['rustc', '+' + selected, '--print', 'sysroot'], text=True).strip()
+    env = dict(cargo_environment(sysroot), XINYI_RUST_TOOLCHAIN=selected, PYTHON=sys.executable)
     subprocess.run(['cargo', '+' + selected, 'build', '--locked', '--release',
+                    *(['--features', 'live'] if live else []),
                     '-Z', 'build-std=core'], cwd=ROOT, env=env, check=True)
 
 
 if __name__ == '__main__':
-    build()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--live', action='store_true', help='Build the RAM-backed Live kernel')
+    build(live=parser.parse_args().live)

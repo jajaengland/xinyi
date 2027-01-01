@@ -1,6 +1,6 @@
 """Build freestanding Rust as a Xinyi flat BIN or static ELF32 executable."""
 import argparse
-from build_kernel import toolchain as kernel_toolchain
+from build_kernel import cargo_environment, toolchain as kernel_toolchain
 import json
 import os
 from pathlib import Path
@@ -86,7 +86,7 @@ def main():
                         "-C", "relocation-model=static",
                         "-C", f"linker={linker}", "-C", f"link-arg=-T{ROOT / ('sdk/user-elf.ld' if args.format=='elf' else 'sdk/user.ld')}",
                         "-C", "link-arg=--gc-sections", *(["--cfg","xinyi_elf"] if args.format=="elf" else []),
-                        *objects], capture_output=True, text=True)
+                        *objects], env=cargo_environment(sysroot), capture_output=True, text=True)
         sys.stderr.write(built.stderr)
         artifacts = []
         for line in built.stdout.splitlines():

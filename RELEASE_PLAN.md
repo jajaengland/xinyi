@@ -19,7 +19,7 @@ out of the release assets.
 
 ## Stage the candidate
 
-Use the same application package for the installed BIOS disk and combined USB. Build the ordinary kernel and run `tools/system_qemu.py --kernel KERNEL --package PACKAGE --output BIOS_IMG` first. The Live build replaces the ordinary kernel at the Cargo output path. Build that kernel with the same toolchain and `--features live`, then run `tools/build_live_usb.py --combined --kernel KERNEL --package PACKAGE --output USB_IMG`. Build the native preview separately.
+Use the same application package for the installed BIOS disk and combined USB. Build the ordinary kernel and run `tools/system_qemu.py --kernel KERNEL --package PACKAGE --output BIOS_IMG` first. The Live build replaces the ordinary kernel at the Cargo output path. Build that kernel with `python tools/build_kernel.py --live`, then run `tools/build_live_usb.py --combined --kernel KERNEL --package PACKAGE --output USB_IMG`. Build the native preview separately.
 
 After testing, run the following with Python 3.11 or newer and a new output directory.
 
@@ -31,7 +31,7 @@ The staging tool checks that the two desktop images carry identical app files, t
 
 ## UEFI boot for the i686 desktop
 
-Build the Live kernel with `cargo +nightly build --release --features live -Z build-std=core`.
+Build the Live kernel with `python tools/build_kernel.py --live`.
 Use `tools/build_live_usb.py` to prepare the 16 MiB app volume, then
 `tools/build_uefi_loader.py` to embed that volume and kernel in `BOOTX64.EFI`.
 The EFI loader build requires NASM and `rustup +nightly target add x86_64-unknown-uefi`.

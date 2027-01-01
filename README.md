@@ -192,7 +192,7 @@ For an idle reading, leave the desktop alone with all apps closed for 15 seconds
 
 ## USB images
 
-Build the combined image with a release kernel built using `--features live` and its application package directory.
+Build the combined image with a release kernel built using `python tools/build_kernel.py --live` and its application package directory.
 
 ```powershell
 python tools/build_live_usb.py --combined --kernel KERNEL --package PACKAGE --output xinyi-live-installer-usb.img
