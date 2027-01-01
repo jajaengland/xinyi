@@ -22,7 +22,7 @@ def main():
         if Path(directory).is_dir():environment["PATH"]=directory+os.pathsep+environment["PATH"]
     qemu=shutil.which("qemu-system-i386",path=environment["PATH"])
     if not qemu:parser.error("QEMU is required to verify the installed release")
-    subprocess.run(["cargo","+nightly","build","--release","-Z","build-std=core"],cwd=ROOT,env=environment,check=True)
+    subprocess.run([sys.executable,str(ROOT/"tools/build_kernel.py")],cwd=ROOT,env=environment,check=True)
     if args.output_dir:
         directory=args.output_dir.resolve();directory.mkdir(parents=True)
     else:
@@ -54,6 +54,8 @@ def main():
     subprocess.run([sys.executable,str(ROOT/"tools/window_drag_qemu.py"),"--disk",str(image),"--output",str(directory/"desktop-drag-check.json"),"--desktop","--check"],
                    cwd=ROOT,env=environment,check=True)
     subprocess.run([sys.executable,str(ROOT/"tools/terminal_clipboard_qemu.py"),"--disk",str(image),"--vga","cirrus","--usb"],
+                   cwd=ROOT,env=environment,check=True)
+    subprocess.run([sys.executable,str(ROOT/"tools/monitor_qemu.py"),"--disk",str(image),"--qemu",qemu],
                    cwd=ROOT,env=environment,check=True)
     for suite in ("pty_qemu.py", "files_qemu.py", "files_settings_qemu.py", "widgets_qemu.py", "elf_qemu.py", "large_files_qemu.py", "resize_qemu.py", "maximize_qemu.py", "window_lifecycle_qemu.py", "keyboard_qemu.py", "io_qemu.py"):
         subprocess.run([sys.executable,str(ROOT/"tools"/suite),"--disk",str(image),"--vga","cirrus","--usb"],
@@ -124,7 +126,7 @@ def main():
         "Windows can move partly off-screen; the bottom taskbar remains accessible.\n"
         "Type multitask for two concurrent protected counter windows; Q quits the focused app, C crashes it, Escape exits the demo.\n"
         "Ctrl+Alt+K stops the focused app; multitask hog verifies timer preemption of a CPU-bound app.\n"
-        "Up to four apps run together. Close apps before choosing Shell; Escape cancels menus or goes to the focused app.\n"
+        "Up to eight app windows run together. Open Monitor with Ctrl+Shift+Esc for CPU, RAM, drive usage and processes. Close apps before choosing Shell; Escape cancels menus or goes to the focused app.\n"
         "Choose FILES in Apps to browse folders, open files, create folders and confirm recycling.\n"
         "Drag lower-right grips to resize Files/Notepad; Terminal grows vertically and keeps 80 columns. Maximize/restore with the title-bar button or double-click; normal placement is remembered.\n"
         "shutdown flushes the disk and powers off or safely halts; in Desktop, save your work then shutdown confirm.\n"
@@ -132,7 +134,7 @@ def main():
         "Settings: choose desktop/title colours; Apply previews, Save writes /GUI.CFG for future boots.\n"
         "The mouse/windowtest tests and application windows use a simple built-in ASCII bitmap font.\n"
         "Notepad is /APPS/NOTEPAD/NOTEPAD.BIN: mouse toolbar, keyboard editing, Ctrl+S save, Ctrl+Q quit.\n"
-        "USB access uses BIOS EDD for the boot drive only; no hotplug/native USB or UEFI support.\n"
+        "This image boots with BIOS. Supported xHCI USB storage volumes mount read-only.\n"
         "run --read-only APP allows reads; run --isolated APP also blocks reads. Both block writes, shell controls, shared clipboard and child launches.\n"
         "Viewer defaults to read-only; ps displays access. Unflagged other apps remain trusted.\n"
         "BIGDEMO demonstrates a real >64 KiB ELF image, static asset, writable globals/BSS and heap; it defaults to isolated access.\n"
