@@ -1,22 +1,59 @@
-# Xinyi Legacy
+# Xinyi
 
-Xinyi Legacy is the original 32-bit Xinyi operating system. The new [Xinyi](https://github.com/jajaengland/xinyi-next) is a separate project with its own x86-64 kernel.
+[Download Xinyi 0.2.0](https://github.com/jajaengland/xinyi/releases/tag/v0.2.0) | [Release notes and boot instructions](RELEASE_NOTES_0.2.0.md)
 
-Xinyi is an experimental 32-bit x86 operating system written in Rust and x86 assembly. It includes a text shell, a small multitasking desktop, FAT16 storage and protected filesystem applications.
+Xinyi maintains two separate builds for the long term. The 32-bit i686 build runs the desktop and applications and will continue receiving features and fixes. The native 64-bit x86-64 UEFI build currently provides an early diagnostic console.
+
+Xinyi is an experimental x86 operating system written in Rust and x86 assembly. It includes a text shell, a small multitasking desktop, FAT16 storage and protected filesystem applications.
 
 > **Xinyi is a vibe-coded OS.** Much of the code was written with AI coding tools, guided and tested by the project maintainer. It is an experimental hobby project.
 
-## Build and run
+Xinyi can browse FAT32 volumes and create, save, rename, move, or delete regular 8.3 files on supported disks. Entries with long names can be opened through their short aliases. Folder mutations, recursive transfers, and streamed writes are currently FAT16-only. Use `disks` and `use NUMBER` to mount a FAT32 volume, then open Files. This supports whole-disk FAT32 and primary MBR FAT32 partitions with 512-byte sectors and 8.3 names (including aliases for long names). On GPT disks, Xinyi can open the first compatible FAT32 Basic Data partition in read-only mode after validating the primary header and partition table. The EFI System Partition is skipped.
+
+Files shows additional supported IDE and SATA disks under `/VOLUMES/DRIVEn` while keeping the system volume mounted. Additional IDE and SATA disks can expose multiple supported partitions as separate read-only drives. The existing first volume keeps its `DRIVEn` path, and further volumes use names such as `D02P02` in the shell. Files assigns drive letters to these volumes in order. An installed system keeps its active partition at A: and lists supported data partitions on the same disk next, read-only. Those volumes have internal paths such as `/VOLUMES/SYSP02`. EFI System Partitions are skipped. On UEFI or direct kernel boots, the desktop automatically mounts supported partitions from up to two directly attached USB disks on one xHCI controller, read-only. It supports primary MBR FAT16/FAT32 partitions, up to eight GPT FAT32 Basic Data partitions, or a whole-device FAT volume. The shell paths are `/VOLUMES/USB`, `/VOLUMES/USB2`, and so on. Ejecting a disk removes all its partitions together. In Files, the Drives sidebar shows A: for the system volume and assigns B: onward in order to other mounted volumes, including USB storage. Attached USB volumes keep their letters when another USB disk is removed. Each drive has its own root and a drive-letter address. Switch drives in the sidebar. Click an entry to open it, or Tab to Drives and use the arrow keys and Enter. To eject every USB disk, open Apps and select **Eject USB**. To eject only one USB disk, use a partition's drive letter in the physical shell, for example `usb eject C:`. Wait for the menu to confirm ejection before unplugging. If a file operation is still running, finish it and try again. Reinserting the drive makes it eligible for automatic mounting again. The physical shell also supports manual mounting with `usb mount`. The driver supports directly attached xHCI Bulk-Only storage with 512-byte sectors and FAT16 or FAT32. Use `usb unmount` to detach all USB disks and `usb probe` for diagnostics.
+
+## Native x64 preview
+
+The 32 MiB x64 disk boots a standalone diagnostic kernel in QEMU with x86-64 UEFI firmware. It has a framebuffer console and interrupt-driven PS/2 input. Commands are `help`, `uname`, `memory`, `heap`, `display`, `paging`, `uptime`, `keyboard`, `demo`, `busy`, `tasks`, `clear` and `halt`. Use Left/Right, Home/End, Delete and Backspace to edit a command. Up and Down browse the last 16 commands. Escape clears the line. Use `heap` for allocated bytes and remaining physical frames, and `paging` for protection status. The x64 kernel requires CPU support for non-executable pages (NX). The `keyboard` command shows IRQ1 and dropped scancode counts. Desktop, disk access and application support are still exclusive to i686.
+
+Run `demo` to start two background kernel tasks. Type `tasks` while they run to see both counters and the number of active and finished tasks. They finish after roughly three and six seconds. Run `heap` during and after the demo to watch the stack frames return to the free pool.
+
+Run `busy` for a four-second test with two CPU-bound workers that never yield. Type `tasks` to see their progress and the cumulative timer preemption count. Both workers share the kernel address space.
+
+```powershell
+rustup toolchain install nightly-2026-10-08 --profile minimal --target x86_64-unknown-uefi
+python tools/build_x64.py
+python tools/x64_qemu.py
+```
+
+Run `python tools/x64_qemu.py --memory-mib 512 --high-memory` to place some guest RAM above 4 GiB and verify the active page table root is there. The test checks breakpoint return, a controlled stack guard fault, page permissions, heap allocation, frame reuse, command history, timer progress and two consecutive runs of the cooperative task demo and timer preemption during CPU-bound work. Run `python tools/test_host.py --suite x64_frames x64_heap` for allocator tests.
+
+The image is `target/x64/xinyi-x64.img`. The test boots a snapshot, uses a private copy of firmware variables, and writes `console.png` and `boot.log` beside the image. On systems without the standard Windows QEMU installation, supply `--qemu`, `--firmware` and `--vars` paths for QEMU and a matching pair of x64 EDK II firmware files.
+
+## Build and run the i686 desktop
 
 Requirements: Rust nightly with `rust-src`, Cargo, NASM, Python 3 and `qemu-system-i386` on `PATH`. The build scripts are primarily tested on Windows with MSYS2; some tools include Windows-specific QEMU defaults.
 
 From the repository root:
 
 ```powershell
-rustup component add rust-src --toolchain nightly
-cargo +nightly build --release -Z build-std=core
+rustup toolchain install nightly-2026-10-08 --profile minimal --component rust-src
+python tools/build_kernel.py
 python tools/build_release.py
 ```
+
+The kernel, bundled applications and UEFI loader use Rust nightly-2026-10-08 by default. The build accepts an installed nightly alias with the same compiler commit. Set XINYI_RUST_TOOLCHAIN to override the selection for a toolchain experiment. Install the x86_64-unknown-uefi target on the selected toolchain for UEFI packaging. Host CI uses Rust 1.99.0 and Python 3.14.2. NASM and QEMU come from the host. Their versions are recorded in QEMU CI and can differ between runs.
+
+### Foundation checks
+
+| Command | Coverage |
+| --- | --- |
+| `python tools/test_host.py` | Rust models, SDK layouts and permission checks. No VM required. |
+| `python tools/check_foundation.py` | Host tests, smoke harness, locked kernel build, desktop startup, console fallback, shell and process smoke tests. |
+| `python tools/check_foundation.py --integration` | Also creates a private 16 MiB BIOS disk, exercises workspaces, and checks queued and active I/O owner termination under native and firmware IDE. |
+| `python tools/build_release.py` | Separate release packaging and broader emulator checks. Updates the local release pointer on success. |
+
+Run these commands from the repository root. The foundation checks use temporary disks and leave the release pointer alone. Host tests now retain logs and JSON while removing their temporary binaries.
 
 The release builder runs QEMU checks and creates a new folder under `target/releases/` containing a bootable `xinyi.img`, the kernel, separate `/APPS` files, usage notes and checksums. `target/latest-release.json` records its location. Run the generated `Launch-Xinyi.cmd` on Windows, or use:
 
@@ -32,6 +69,16 @@ qemu-system-i386 -kernel target/i686-unknown-none/release/rust-os
 
 ## Desktop and applications
 
+The Xinyi desktop uses a four-workspace panel inspired by 1990s Unix workstations. Gold marks count windows on each workspace. Up to eight application windows share the four workspaces. The panel switches to two rows on smaller screens when a fifth window opens. Files, shortcuts and wallpaper are shared too.
+
+- Click the terminal icon beside Apps to launch a Terminal.
+- Right-click empty wallpaper and toggle **Focus follows mouse** to direct keyboard input to the window under the pointer. Hovering keeps the stacking order. Clicking raises a window. Click-to-focus is the default for each desktop session.
+- Click a numbered workspace or press **Ctrl+Alt+Left/Right**. Hold **Shift** as well to take the focused window along.
+- **Alt+Tab** cycles through local apps. Click a dimmed task to jump to the workspace numbered on its button.
+- Hold **Alt** and drag inside a floating window with the left mouse button to move it.
+- Right-click the background for Terminal, Applications, Show/restore desktop and desktop file actions. **Super+D** hides or restores windows on the current workspace only.
+
+
 Xinyi opens the desktop automatically after startup. Choose Shell with no apps running, or press Escape on an empty desktop with no selection, to reach the physical console. Enter `desktop` to reopen it. If the desktop cannot start, startup falls back to the console.
 
 Apps use one folder per application: `/APPS/NOTEPAD/NOTEPAD.BIN` and `/APPS/NOTEPAD/NOTEPAD.APP`, with any assets alongside them. To install a new app, put its folder on the mounted FAT16 volume (for example `/INBOX/SAMPLE`), select it in Files, choose **Install** or right-click **Install app**, then confirm with **Y**. It appears in Apps immediately on reopening the launcher. To uninstall, select its folder inside `/APPS`, choose **Remove**, and confirm. Running apps must be closed first. Removal deletes the app folder and bundled files; documents elsewhere stay intact. **N** or Escape cancels either prompt.
@@ -40,16 +87,16 @@ Bundles use an ASCII app ID of 1–8 letters/digits/underscores beginning with a
 
 The current limits are 64 launcher apps, 64 entries per app tree, 1 MiB per file, 8 MiB total bundle data, and eight path components. Installation uses a reserved `/APPS/_STAGE` folder and publishes the final name only after copying succeeds. Removal first renames the app to `/APPS/_TRASH`. After an interrupted operation these reserved folders stay hidden from Apps and are preserved for manual recovery; a later operation refuses to overwrite them. This first version installs from the currently mounted volume; it does not download apps or access a second USB volume.
 
-The desktop has a bottom taskbar, clock, system-sound controls, and single-click Files, Terminal, Settings and Desktop shortcuts. Apps opens a searchable two-column launcher with code-drawn icons and short descriptions. Type part of an app name, use arrows/Home/End, and press Enter. Escape dismisses the launcher without reaching an app underneath. Sound popup changes are immediate; Settings Save or `sounds save` keeps them on disk. Desktop shortcuts respond only where another window is not covering them.
+The panel includes Apps, a Terminal launcher, running tasks, a workspace switcher, volume, clock and Shell. When multiple instances of an app are open, each button shows its process ID. Press **Ctrl+Shift+Esc** to match that number to a row in Monitor. The Root desktop icon opens Files. Apps opens a searchable two-column launcher with code-drawn icons and short descriptions. Type part of an app name, use arrows/Home/End, and press Enter. Escape dismisses the launcher without reaching an app underneath. Sound popup changes are immediate; Settings Save or `sounds save` keeps them on disk. Desktop shortcuts respond only where another window is not covering them.
 
-Type `desktop` at the shell. Apps discovers installed app folders in `/APPS`, as well as legacy loose `.BIN` and `.ELF` files. Up to four root application windows and their attached text processes can run together.
+Type `desktop` at the shell. Apps discovers installed app folders in `/APPS`, as well as legacy loose `.BIN` and `.ELF` files. Up to eight root windows can run together within a twelve-process limit that includes their text children.
 
 App titles, descriptions, icon choices and restrictive access profiles come from sibling `/APPS/NAME/NAME.APP` manifests, documented in [programs/manifests/README.md](programs/manifests/README.md). Missing manifests retain filename/generic-icon discovery; invalid present manifests refuse execution. Files resolves TXT/LOG/MD/CFG/INI/CSV/APP and extensionless documents to Notepad, WAV to Player, and DAT/RAW/HEX to Viewer. Unknown types report no handler; conflicting handlers report ambiguity. BIN/ELF opening keeps the explicit executable path through Terminal. The whole-system installer preserves app folders, manifests, and assets.
 
 - **Files:** browse folders, open documents in Notepad, run programs through Terminal, create folders and confirm recycling. F5 refreshes; PageUp/PageDown changes pages. Click empty space to clear selection; arrow keys select an item again. F2 renames a file or unused folder. Ctrl+click toggles items; Shift+click selects a range; Ctrl+A selects up to 32 items. Right-click for actions. Copy/Move (Ctrl+C/X) shares the selection across Files windows, even after closing the source window; open a destination and Paste (Ctrl+V). Folders transfer recursively. Existing names offer Paste as rather than overwrite. Delete/Recycle moves selected files or folders to Recycle Bin after confirmation.
 - **Settings:** choose desktop and active title-bar colours. Apply changes the current session; Save writes `/GUI.CFG` on the mounted drive for the next boot.
-- **Notepad:** edit ASCII documents up to 64 KiB, with scrolling, four undo steps and unsaved-change prompts. Drag or Shift+arrows selects text; Ctrl+A/C/X/V selects all, copies, cuts and pastes. Ctrl+S saves, Ctrl+Shift+S opens Save As, Ctrl+O opens a file, Ctrl+N starts a new document, Ctrl+Z/Y undoes/redoes and Ctrl+Q quits. Open/Save As browses folders without changing the working directory.
-- **Terminal:** uses the same shell as the physical console. Text apps launched from Apps automatically get a terminal window. Ctrl+C interrupts a program; Ctrl+Shift+C copies selected output; Ctrl+V pastes. Drag the right-hand scrollbar, click its arrows/track, or use Shift+PageUp/PageDown for up to 64 rows of scrollback. The text area retains all 80 columns.
+- **Notepad:** edit ASCII documents up to 64 KiB, with scrolling, four undo steps and unsaved-change prompts. Drag or Shift+arrows selects text; Ctrl+A/C/X/V selects all, copies, cuts and pastes. Ctrl+S saves, Ctrl+Shift+S opens Save As, Ctrl+O opens a file, Ctrl+N starts a new document, Ctrl+Z/Y undoes/redoes and Ctrl+Q quits. Open/Save As browses folders without changing the working directory. Use Drives or Alt+D to switch volumes in the shared Open and Save dialogs. Save As keeps the filename when you switch drives and requires a writable destination. Ctrl+F opens Find. Enter or F3 moves to the next match, Shift+F3 moves back, and Escape closes Find. Search ignores ASCII letter case and wraps at the ends of the document. Ctrl+H opens Replace. Type the search text, press Tab, and enter the replacement. Enter replaces one match and Ctrl+Enter replaces all. Close the bar with Escape to return to editing. Ctrl+Z undoes Replace All in one step.
+- **Terminal:** uses the same shell as the physical console. Text apps launched from Apps automatically get a terminal window. Drag to select output. Ctrl+C copies the selection or interrupts a program when no text is selected. Ctrl+Shift+C and Ctrl+Insert also copy; Ctrl+V, Ctrl+Shift+V, and Shift+Insert paste. Drag the right-hand scrollbar, click its arrows/track, or use Shift+PageUp/PageDown for up to 64 rows of scrollback. The text area retains all 80 columns.
 - **EDIT:** text-mode file editor, also usable inside Terminal. Ctrl+S saves; Ctrl+Q quits.
 - **Snake / Tetris:** text games with pause/restart; Escape quits. Snake beeps when food is collected.
 - **Counter / Hello:** small application and scheduling examples.
@@ -59,15 +106,17 @@ Use the maximize/restore title-bar button or double-click the title bar in Files
 
 Open **Applications** from Apps (search `appmgr`) to inspect up to 64 installed bundles, their versions and access profiles. Launch opens the selected app; Open folder shows its bundle in Files. Remove requires confirmation and refuses running apps or the manager itself. Install and Update accept an absolute source bundle folder outside /APPS or an offline `.XAP` package, then show its version and access before confirmation. Build a package with `python tools/package_app.py BUNDLE_FOLDER --output APP.XAP`; see [offline package limits and recovery](APP_PACKAGES.md). Restore rolls back the retained update backup; Discard backup keeps the current version and permanently removes the backup. Only one update backup is retained per drive. Operations show a working message while the kernel validates and copies files. Arrow/Home/End and Page Up/Down navigate; Enter launches, Delete reviews removal and F5 refreshes. Defaults (or Ctrl+D) chooses the selected app for an extension such as TXT; use - for extensionless files. The app must declare that type in its manifest. Reset type restores automatic matching. Preferences are saved per drive in /DEFAULTS.CFG; missing or incompatible preferred apps require choosing or resetting the default. Permissions (Ctrl+P) saves a read-only, media or isolated restriction for the selected bundle; Declared removes that saved restriction. Close and reopen the app to apply changes. These controls reduce service access and do not provide a complete sandbox.
 
+The optional [7-Zip Terminal app](programs/sevenzip/README.md) lists and tests small `.7z` archives. Build it as an offline `.XAP` package with `tools/build_7zip.py`.
+
 Before installing, updating or removing an app in Files, a review shows its manifest title, version, destination and access profile. Install/update metadata is reread before confirmation; changed metadata requires a fresh review. The kernel independently validates the bundle and enforces version/access restrictions. Removal can proceed when metadata is missing, so broken bundles remain removable. These profiles limit OS services and are not a complete security sandbox.
 
-Files has a primary toolbar, Back/Forward/Places navigation and a separate address field. Use More (or right-click) for Rename, Copy, Move, Paste, Recycle, Properties and app install/remove/update. Previous/Next below the list and PgUp/PgDn browse pages. Disabled navigation controls are dimmed.
+Files has a primary toolbar, Back/Forward/Places navigation and an editable address field. Click it or press Ctrl+L, then type or paste a folder path and press Enter. Escape cancels. Alt+Up opens the parent folder, and Ctrl+Shift+N creates a folder. Use More (or right-click) for Rename, Copy, Move, Paste, Recycle, Properties and app install/remove/update. Previous/Next below the list and PgUp/PgDn browse pages. Disabled navigation controls are dimmed.
 
 Drag the lower-right grip to resize Files or Notepad; Notepad reflows text and Files shows more rows. Terminal expands its background and right-edge scrollbar horizontally and grows vertically to display up to 32 rows when maximised, while preserving the 80-column text-program layout. Apps that do not opt in remain fixed-size.
 
 Closing an app shifts the remaining taskbar buttons left; new apps append on the right.
 
-Use **Alt+Tab** to cycle apps in taskbar order and **Shift+Alt+Tab** to cycle backwards, including minimized apps. **Alt+F4** requests a normal close so editors can prompt to save. **Ctrl+Esc** opens Apps; use arrows, Home/End and Enter to launch, or Escape to cancel.
+Use **Alt+Tab** to cycle apps in taskbar order and **Shift+Alt+Tab** to cycle backwards, including minimized apps. **Alt+F4** requests a normal close so editors can prompt to save. **Super+E** opens Files at the system root. **Super+D** shows the desktop; press it again to restore the windows it hid. **Super+Left/Right** snaps the active resizable window when it fits. **Super+Up** maximises and **Super+Down** restores. On the desktop, **F1** opens the searchable shortcut reference. **Ctrl+Shift+Esc** opens Monitor. Select a process, press Delete, then confirm with Y. **Print Screen** saves a BMP at the root of the system volume, downscaled to fit the image viewer when needed. Tap **Super** or press **Ctrl+Esc** to open Apps; use arrows, Home/End and Enter to launch, or Escape to cancel.
 
 During desktop file operations, the working app's window title shows `I/O` and a completed block-operation count. Other apps remain usable. Ctrl+Alt+K waits for an active filesystem operation to finish before reclaiming that process. Terminal typing and non-disk commands remain live; submitted filesystem commands wait for the worker.
 
@@ -86,6 +135,20 @@ The old bundle remains in `/APPS/_BACKUP`, bound to its ID by `/APPS/_UPD.ID`. A
 Image viewer opens BMP documents from Files, desktop icons, Ctrl+O or a file drop. Open Image viewer from Apps for a built-in procedural sample. F selects fit-to-window (without upscaling); 1 selects actual size and arrow keys pan. The window supports maximise/restore. Current support is uncompressed 24-bit BGR and 32-bit BGRX BMP with 40/108/124-byte DIB headers, either row orientation, dimensions up to 2048 per side and files up to 768 KiB. Alpha, palettes, RLE/bitfield compression, PNG, JPEG, GIF and colour-profile conversion are not implemented. Parsing runs inside the read-only app; the kernel only copies bounded RGB tiles into its owned window. `tools/make_image_sample.py` regenerates the included sample with no external assets or dependencies.
 
 ## Shell and storage
+
+Run `volumes` to list the same mounted drive letters shown in Files. Use
+`cd A:`, `ls B:`, or `cat B:/DOCS/HELLO.TXT` with the appropriate letter.
+Drive-qualified paths start at that drive's root. Plain relative paths use
+the current directory. Shell prompts and `pwd` still show canonical paths
+such as `/VOLUMES/USB/DOCS`.
+
+Use `script REPORT.TXT` in Terminal or the physical shell to run a saved
+inspection routine. Create a UTF-8 text file up to 1024 bytes in Notepad
+with one command per line. Blank lines and lines starting with `#` are ignored.
+Scripts support `echo`, `pwd`, `ls`, `cat`, `version`, `uname`, `date`,
+`uptime`, and `ps`. Paths are relative to the shell's current folder.
+The shell validates every command before running the first one. File
+errors appear in the usual output, and subsequent commands still run.
 
 `help` lists commands. Common commands include:
 
@@ -109,7 +172,7 @@ The system mounts its boot filesystem automatically. BIOS boot-drive access supp
 
 `install NUMBER` previews a bootable installation onto a supported IDE or SATA destination and stages `/APPS` from the mounted source. Only `install confirm` immediately after the preview applies it. Compatible FAT16 layouts can be preserved; incompatible layouts are replaced after confirmation. `format` previews a whole-disk quick format; `format confirm` applies it and removes existing partitions and bootability. **Both operations can destroy data: inspect the target and preview carefully.**
 
-An installer USB image built with `tools/build_installer_usb.py --release DIRECTORY --output IMAGE` boots directly into the graphical setup wizard. To preview the wizard from a regular boot image with the bundled apps, press Esc to leave the desktop and enter `setup` at the physical console. Review the target and its capacity before choosing **Install now**. Xinyi uses only a FAT16 partition of up to about 2 GiB. On a fresh install, the wizard warns when the remaining space will be left unallocated.
+The combined USB opens a startup menu in Legacy BIOS and x64 UEFI. Choose **Live desktop** for a temporary RAM session or **Installer** to open the graphical wizard. After you choose UEFI, the wizard checks for an existing Xinyi installation on the selected disk and opens its maintenance page when it finds an unambiguous match. The page offers **Review update** or **Review rollback** when those operations are available. Review the destination before confirming any operation.
 
 `run --read-only APP [ARGS]` allows reads from the mounted volume but denies file mutations, child launches, shared clipboard access, changing desktop colours and terminal-control services that can execute shell commands. `run --isolated APP [ARGS]` also denies file reads/listing. These modes work from the console and Terminal. Viewer uses read-only access automatically; its title shows `[RO]`. `ps` reports access profiles. BigDemo uses isolated access automatically. Player uses a media profile that allows reading and PCM playback. Other unflagged applications retain trusted access for compatibility, so choose a restricted mode for unfamiliar programs. Read-only access covers the entire mounted volume, not just a selected file. These initial profiles do not provide resource quotas or protection from kernel bugs.
 
@@ -117,7 +180,27 @@ An installer USB image built with `tools/build_installer_usb.py --release DIRECT
 
 `shutdown` flushes the selected disk before attempting ACPI soft-off. From the desktop terminal, save your work and use `shutdown confirm` to close the running applications. If power-off is unsupported, Xinyi restores text mode, reports that it is safe to turn off the computer, and halts. Flush failures cancel shutdown.
 
+## Monitor
+
+Open **Apps > Monitor** or press **Ctrl+Shift+Esc** to launch it or bring it forward. Monitor is a bundled desktop application. It needs one free window slot on first launch. You can resize, maximise or minimise it like other apps.
+
+The graphs show up to 60 seconds of CPU activity, RAM in use and combined disk reads and writes. Press **Space** or click **Pause** to freeze the view. Sampling continues in the background. The A: bar shows allocated space. Scanning a large FAT can take time. The scan yields to application disk requests and refreshes 15 seconds after completion.
+
+Click a column heading to sort. Select a row with the mouse or arrow keys to see private memory and window buffers separately. The read and write columns count cumulative logical traffic through the desktop disk worker, including metadata and cache hits. Reading the same file twice can count twice. **Delete** or **End process** asks for confirmation. **Y** ends the selected PID and **Escape** cancels. Ending an app can discard unsaved work.
+
+For an idle reading, leave the desktop alone with all apps closed for 15 seconds, then open Monitor. The footer averages up to ten recent quiet samples in the last minute. It excludes periods with user input, running applications, disk worker activity or an active Monitor scan request. The live graphs include Monitor itself. CPU measures guest activity and RAM includes kernel reservations.
+
 ## USB images
+
+Build the combined image with a release kernel built using `--features live` and its application package directory.
+
+```powershell
+python tools/build_live_usb.py --combined --kernel KERNEL --package PACKAGE --output xinyi-live-installer-usb.img
+```
+
+Flash the image in raw/DD mode and choose the USB entry in the firmware boot menu. Live session changes disappear on reboot.
+
+The legacy release packaging command is still available.
 
 ```powershell
 python tools/build_usb.py
@@ -125,16 +208,16 @@ python tools/build_usb.py
 
 This packages and tests the latest verified release. `target/latest-usb.json` records the raw image and checksum. Flash the image in raw/DD mode, then boot in legacy BIOS mode. Flashing replaces the selected USB drive's contents.
 
-USB access uses BIOS services for the boot drive only. Unmount before removal. Firmware writes are read back, but there is no portable firmware cache-flush guarantee.
+Legacy boot media can use BIOS disk services. Use Eject USB for removable storage mounted through the native xHCI driver. Firmware writes are read back, but there is no portable firmware cache-flush guarantee.
 
 ## Current limits
 
-- Legacy BIOS boot; no UEFI or native USB/AHCI drivers.
+- Legacy BIOS and x64 UEFI boot, with native SATA/AHCI on supported controllers. Automatic USB mounting is limited to supported xHCI mass storage and is read-only.
 - FAT16 volumes below 2 GiB, ASCII 8.3 names and paths up to eight components.
 - Positional file APIs support 1 MiB files in chunks up to 16 KiB. The Viewer app displays hex/ASCII pages without loading the whole file. Copy-on-write range edits require free space for the complete replacement and become slower as files grow. Existing recursive copy/move remains limited to 64 KiB per file.
 - Notepad documents: 64 KiB of ASCII text, with a scrollbar and four undo steps. Shell text commands, EDIT and the shared clipboard retain their 1024-byte limit. ELF executable files: 1 MiB; flat binaries: 64 KiB.
 - Flat binaries remain supported. Static ELF32/i386 apps can use writable data/BSS (up to a 1 MiB image span) and a private heap capped at 1 MiB. ELF files can be up to 1 MiB; flat binaries retain their 64 KiB cap. No dynamic linking, TLS, user threads or Linux ABI compatibility.
-- Bounded opt-in window resizing, shared GUI controls and selectable desktop resolutions up to 1280x1024; 100%, 125% and 150% desktop scaling; no GPU acceleration.
+- Bounded opt-in window resizing, shared GUI controls and selectable desktop resolutions up to 1920x1080; 100%, 125% and 150% desktop scaling; no GPU acceleration.
 - Desktop app file calls are queued and yield between completed disk blocks; other apps keep running during saves and copies. Desktop executable reads share the yielding worker; individual firmware/controller calls and kernel shell file commands still run synchronously.
 - Folder transfers: up to 256 entries per tree, eight path components and 64 KiB per file. Batch operations stop on failure; completed items and partial destination trees can remain.
 - ACPI shutdown supports simple static legacy S5 tables; firmware needing AML methods, hardware-reduced ACPI or unsupported table layouts uses the safe halt fallback.
@@ -256,7 +339,7 @@ Compiler/tool versions, build output, the smoke transcript, and per-mode emulato
 
 ### Wheel, power and message dialogs
 
-The mouse wheel scrolls the window under the pointer without changing keyboard focus. Files, file pickers, Notepad, Terminal history, Viewer, native-size images, Applications and Recycle Bin support it; the open Apps menu uses the wheel to change pages. Standard PS/2 mice still work without a wheel.
+The mouse wheel scrolls the window under the pointer without changing keyboard focus. Files, file pickers, Notepad, Terminal history, Viewer, native-size images, Applications and Recycle Bin support it; the open Apps menu scrolls by rows with the wheel or scrollbar. Page Up and Page Down move by a screen, and the arrow keys keep the selected app in view. Standard PS/2 mice still work without a wheel.
 
 Apps now has **Shut down** and **Restart** buttons. Both show an unsaved-work confirmation; Escape cancels and Y confirms. Save your work first. File operations and pending app loading must finish before the action proceeds, and disks are synchronized before power-off or reset.
 
