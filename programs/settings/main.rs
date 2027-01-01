@@ -2,6 +2,9 @@
 #![no_main]
 #[path = "../../sdk/xinyi.rs"]
 mod xinyi;
+#[allow(dead_code)]
+#[path = "../../src/display_layout.rs"]
+mod display_layout;
 use xinyi::{
     appearance::{self, Theme},
     gui, key,
@@ -29,22 +32,63 @@ enum Control {
     Image,
     Mode,
     Colour,
+    Resolution,
+    Scale,
+    SaveDisplay,
 }
 use Control::*;
 
 const HEX_RECT: Rect = Rect::new(96, 206, 120, 28);
 const BUTTON_CONTROLS: [Control; 8] = [Apply, Save, Defaults, Close, Quieter, Louder, Mute, Test];
-const PAPER_CONTROLS: [Control; 3] = [Image, Mode, Colour];
-const TAB_ORDER: [Control; 15] = [
+const SIDE_CONTROLS: [Control; 6] = [Image, Mode, Colour, Resolution, Scale, SaveDisplay];
+const TAB_ORDER: [Control; 18] = [
     Desktop, Title, Palette, Hex, Quieter, Louder, Mute, Test,
-    Image, Mode, Colour, Apply, Save, Defaults, Close,
+    Image, Mode, Colour, Resolution, Scale, SaveDisplay, Apply, Save, Defaults, Close,
 ];
+
+struct DisplayOptions {
+    mode: usize,
+    scale: u16,
+    allowed: u32,
+    firmware_reboot: bool,
+}
+impl DisplayOptions {
+    fn load() -> Option<Self> {
+        let packed=xinyi::syscall(108,0,0,0);
+        if packed<0 || (packed & 255) as usize >= display_layout::MODES.len() {return None;}
+        Some(Self {mode:(packed & 255) as usize,scale:((packed >> 8)&255) as u16,
+            allowed:((packed >> 16)&31) as u32,firmware_reboot:packed & (1<<21)!=0})
+    }
+
+    fn next_mode(&mut self) {
+        let modes=display_layout::MODES;
+        if let Some(next)=(1..=modes.len()).map(|n|(self.mode+n)%modes.len()).find(|&i|self.allowed & (1<<i)!=0) {
+            self.mode=next;
+            let (w,h)=modes[next];
+            if display_layout::logical_size(w,h,self.scale).is_none() {self.scale=100;}
+        }
+    }
+
+    fn next_scale(&mut self) {
+        let (w,h)=display_layout::MODES[self.mode];
+        let scales=[100,125,150];
+        let at=scales.iter().position(|&scale|scale==self.scale).unwrap_or(0);
+        if let Some(next)=(1..=3).map(|n|scales[(at+n)%3]).find(|&scale|display_layout::logical_size(w,h,scale).is_some()) {
+            self.scale=next;
+        }
+    }
+
+    fn save(&self) -> i32 {
+        xinyi::syscall(108,1,self.mode as u32 | (u32::from(self.scale)<<8),xinyi::directory::volume())
+    }
+}
 
 fn swatch(index: usize) -> Rect {
     Rect::new(16 + (index % 8) as i32 * 56, 120 + (index / 8) as i32 * 40, 48, 32)
 }
 
 struct Settings {
+    handle: u32,
     draft: Theme,
     target: u8,
     hex: TextInput<6>,
@@ -55,7 +99,8 @@ struct Settings {
     palette_index: usize,
     status: &'static [u8],
     wallpaper:xinyi::wallpaper::Request,
-    paper_buttons:[Button;3],
+    side_buttons:[Button;6],
+    display:Option<DisplayOptions>,
     dialog:Option<xinyi::file_dialog::Dialog>,
 }
 impl Settings {
@@ -77,8 +122,10 @@ impl Settings {
         self.status = b"Apply previews; Save persists on the mounted drive.";
     }
     fn apply(&mut self, save: bool) {
+        self.status = if save { b"Saving appearance..." } else { b"Preparing wallpaper..." };
+        self.paint(self.handle);
         let result=xinyi::wallpaper::apply(&self.wallpaper,save);
-        if result<0{self.status=gui::report(2,match result{-8=>b"Unsupported or damaged image. Use an uncompressed 24/32-bit BMP.",-27=>b"Wallpaper BMP must be at most 768 KiB.",-116=>b"Drive changed. Choose the wallpaper again.",-2=>b"Wallpaper image was not found. Choose another file.",-12=>b"Not enough memory to prepare this wallpaper.",_=>b"Wallpaper could not be applied. Previous wallpaper was kept."});return;}
+        if result<0{self.status=gui::report(2,match result{-8=>b"Unsupported or damaged image. Use an uncompressed 24/32-bit BMP.",-27=>b"Wallpaper BMP must be at most 768 KiB.",-22=>b"Wallpaper cannot be displayed with these settings.",-116=>b"Drive changed. Choose the wallpaper again.",-2=>b"Wallpaper image was not found. Choose another file.",-12=>b"Not enough memory to prepare this wallpaper.",_=>b"Wallpaper could not be applied. Previous wallpaper was kept."});return;}
         let n = appearance::apply(&self.draft, save);
         if n == 0 && save {
             let mut data = [0; 8];
@@ -157,6 +204,20 @@ impl Settings {
                 }
                 self.status = b"Apply previews the wallpaper; Save keeps it.";
             }
+            Resolution | Scale | SaveDisplay => {
+                if let Some(display)=self.display.as_mut() {
+                    if control==Resolution {display.next_mode();}
+                    if control==Scale {display.next_scale();}
+                    if control==SaveDisplay {
+                        self.status=match display.save() {
+                            0 if display.firmware_reboot => gui::report(0,b"Display saved. Reboot for the UEFI output mode, or restart the desktop to apply the layout."),
+                            0 => gui::report(0,b"Display saved. Close Settings, click Shell, then type desktop to apply."),
+                            -22 => gui::report(1,b"Choose a resolution and scale that leave at least 800x600 of workspace."),
+                            _ => gui::report(2,b"Display settings could not be saved to the mounted drive."),
+                        };
+                    }
+                }
+            }
         }
         false
     }
@@ -231,7 +292,7 @@ impl Settings {
             self.hex.set(b"");
         } else {
             let control = self.buttons.iter().zip(BUTTON_CONTROLS)
-                .chain(self.paper_buttons.iter().zip(PAPER_CONTROLS))
+                .chain(self.side_buttons.iter().zip(SIDE_CONTROLS))
                 .find(|(button, _)| button.rect.contains(x, y))
                 .map(|(_, control)| control);
             self.focus(control);
@@ -356,9 +417,17 @@ impl Settings {
             )],
         );
         window::draw(w,&[Draw::rect(480,34,152,338,0xffffff),Draw::label(488,42,136,0x20384d,b"Wallpaper")]);
-        for (i,label) in [b"Choose image" as &[u8],match self.wallpaper.mode{0=>b"Mode: Fit",1=>b"Mode: Fill",_=>b"Mode: Center"},b"Use colour"].iter().enumerate(){gui::button_flat_focus(w, &self.paper_buttons[i], label, false, self.focus == Some(PAPER_CONTROLS[i]));}
+        for (i,label) in [b"Choose image" as &[u8],match self.wallpaper.mode{0=>b"Mode: Fit",1=>b"Mode: Fill",_=>b"Mode: Center"},b"Use colour"].iter().enumerate(){gui::button_flat_focus(w, &self.side_buttons[i], label, false, self.focus == Some(SIDE_CONTROLS[i]));}
         let path=&self.wallpaper.path[..self.wallpaper.length as usize];let leaf=path.rsplit(|b|*b==b'/').next().unwrap_or(b"");
-        window::draw(w,&[Draw::label(488,196,136,0x20384d,if path.is_empty(){b"Default background"}else{leaf}),Draw::paragraph(488,224,136,96,0x536c80,b"24/32-bit BMP, up to 768 KiB. Apply previews; Save keeps the image choice.")]);
+        window::draw(w,&[Draw::label(488,190,136,0x20384d,if path.is_empty(){b"Default background"}else{leaf}),Draw::label(488,224,136,0x20384d,b"Display")]);
+        if let Some(display)=self.display.as_ref() {
+            let modes: [&[u8];5]=[b"800 x 600",b"1024 x 768",b"1280 x 720",b"1280 x 1024",b"1920 x 1080"];
+            let scale: &[u8]=match display.scale {125=>b"UI scale: 125%",150=>b"UI scale: 150%",_=>b"UI scale: 100%"};
+            for (offset,label) in [modes[display.mode],scale,b"Save display"].into_iter().enumerate() {
+                let i=offset+3;
+                gui::button_flat_focus(w,&self.side_buttons[i],label,offset==2,self.focus==Some(SIDE_CONTROLS[i]));
+            }
+        } else {window::draw(w,&[Draw::label(488,250,136,0x536c80,b"Unavailable")]);}
         if let Some(dialog)=self.dialog.as_ref(){dialog.paint(w);}
         window::present(w);
     }
@@ -373,7 +442,9 @@ fn main() -> u32 {
     appearance::get(&mut theme);
     let mut paper=xinyi::wallpaper::Request::new();let wallpaper_loaded=xinyi::wallpaper::get(&mut paper);
     let mut s = Settings {
-        wallpaper:paper,paper_buttons:[Button::new(Rect::new(488,72,136,28)),Button::new(Rect::new(488,112,136,28)),Button::new(Rect::new(488,152,136,28))],dialog:None,
+        handle:w,
+        wallpaper:paper,side_buttons:[72,112,152,246,285,324].map(|y|Button::new(Rect::new(488,y,136,28))),dialog:None,
+        display:DisplayOptions::load(),
         draft: theme,
         target: 0,
         volume: xinyi::sounds::volume().clamp(0, 100) as u32,
@@ -410,7 +481,7 @@ fn main() -> u32 {
         match e.kind {
             window::RESET => {
                 buttons = e.buttons;
-                for b in s.buttons.iter_mut().chain(s.paper_buttons.iter_mut()) {
+                for b in s.buttons.iter_mut().chain(s.side_buttons.iter_mut()) {
                     b.reset(e.buttons);
                 }
                 repaint=true;
@@ -429,7 +500,7 @@ fn main() -> u32 {
                 buttons = e.buttons;
                 let mut action = None;
                 for (button, control) in s.buttons.iter_mut().zip(BUTTON_CONTROLS)
-                    .chain(s.paper_buttons.iter_mut().zip(PAPER_CONTROLS))
+                    .chain(s.side_buttons.iter_mut().zip(SIDE_CONTROLS))
                 {
                     let before = (button.hover, button.pressed);
                     if button.pointer(e.x, e.y, e.buttons) {

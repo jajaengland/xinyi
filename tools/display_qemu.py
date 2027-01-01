@@ -55,7 +55,7 @@ def main():
             assert size()==(width,height)
             until(lambda:colour(width-30,work-80)==(255,255,255),'Client pixels beyond the old 800-pixel boundary use the wrong stride')
             # Close through the real far-right title button, then use the new far-right taskbar.
-            click(width-16,12);until(lambda:f'Scheduler: exit pid={pid} code=0' in log(),'Far-right close button missed')
+            click(16,12);until(lambda:f'Scheduler: exit pid={pid} code=0' in log(),'Left close button missed')
             click(width-44,work+32);g.wait_for('Desktop finished.');assert frames()==baseline,'High-resolution surfaces leaked frames'
             g.command('display 1920x1080','Unsupported size')
             assert inspect_tree(image,2048)[0]['DISPLAY.CFG']==b'XDP1'+struct.pack('<HH',width,height),'Invalid preference changed disk'

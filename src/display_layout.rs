@@ -2,7 +2,8 @@
 use core::sync::atomic::{AtomicU32,Ordering};
 static SCALE:AtomicU32=AtomicU32::new(100);
 static SIZE:AtomicU32=AtomicU32::new((800<<16)|600);
-pub const MODES:[(u16,u16);4]=[(800,600),(1024,768),(1280,720),(1280,1024)];
+pub const MAX_WIDTH: usize = 1920;
+pub const MODES:[(u16,u16);5]=[(800,600),(1024,768),(1280,720),(1280,1024),(1920,1080)];
 pub fn supported(w:u16,h:u16)->bool {MODES.contains(&(w,h))}
 pub fn set(w:u16,h:u16) {set_scaled(w,h,100);}
 pub fn set_scaled(w:u16,h:u16,percent:u16) {
@@ -46,4 +47,17 @@ pub fn decode(bytes:&[u8])->Option<(u16,u16)> {
 pub fn encode_scale(percent:u16)->[u8;5] {[b'X',b'U',b'S',b'1',percent as u8]}
 pub fn decode_scale(data:&[u8])->Option<u16> {
     if data.len()==5&&&data[..4]==b"XUS1"&&valid_scale(data[4] as u16) {Some(data[4] as u16)}else {None}
+}
+
+pub fn encode_preferences(w: u16, h: u16, percent: u16) -> [u8; 9] {
+    let [_, _, _, _, wl, wh, hl, hh] = encode(w, h);
+    [b'X', b'D', b'P', b'2', wl, wh, hl, hh, percent as u8]
+}
+
+pub fn decode_preferences(data: &[u8]) -> Option<(u16, u16, u16)> {
+    if data.len() != 9 || &data[..4] != b"XDP2" { return None; }
+    let w = u16::from_le_bytes([data[4], data[5]]);
+    let h = u16::from_le_bytes([data[6], data[7]]);
+    let scale = u16::from(data[8]);
+    logical_size(w,h,scale).map(|_| (w,h,scale))
 }

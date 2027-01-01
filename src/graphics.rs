@@ -12,6 +12,7 @@ pub fn height()->usize {crate::display_layout::height() as usize}
 fn physical_width()->usize {crate::display_layout::physical_width() as usize}
 fn physical_height()->usize {crate::display_layout::physical_height() as usize}
 const LEGACY_BYTES:usize=256*1024;
+const MAX_ROW_BYTES: usize = crate::display_layout::MAX_WIDTH * 4;
 unsafe fn input(port:u16)->u8 {let value:u8;asm!("in al, dx",in("dx")port,out("al")value,options(nomem,nostack,preserves_flags));value}
 unsafe fn output(port:u16,value:u8) {asm!("out dx, al",in("dx")port,in("al")value,options(nomem,nostack,preserves_flags));}
 unsafe fn get(port:u16,index:u8)->u8 {output(port,index);input(port+1)}
@@ -46,8 +47,54 @@ impl Registers {
         input(0x3da);output(0x3c0,0x20);
     }
 }
-struct Session {base:u32,saved:Frames,back:Frames,registers:Option<Registers>,font:Frames,native:Option<crate::vbe::Mode>,cursor:(usize,usize),visible:bool}
+struct Session {base:u32,saved:Frames,back:Frames,presented:Option<Frames>,registers:Option<Registers>,font:Frames,native:Option<crate::vbe::Mode>,cursor:(usize,usize),visible:bool}
 static mut SESSION:Option<Session>=None;
+pub(crate) fn screenshot() -> Result<u16, crate::fat16::Error> {
+    use crate::{diskfs, fat16::Error};
+    let session = unsafe { (&*core::ptr::addr_of!(SESSION)).as_ref() }.ok_or(Error::InvalidVolume)?;
+    let (width, height) = (width(), height());
+    let shrink = (width * height).div_ceil(250_000);
+    let scale = (1..).find(|n| n * n >= shrink).unwrap();
+    let (w, h) = (width / scale, height / scale);
+    let stride = (w * 3).next_multiple_of(4);
+    let len = 54 + stride * h;
+    let frames = Frames::new(len.div_ceil(4096)).ok_or(Error::OutOfMemory)?;
+    let data = unsafe { core::slice::from_raw_parts_mut(frames.base() as *mut u8, len) };
+    data.fill(0);
+    data[..2].copy_from_slice(b"BM");
+    for (at, value) in [(2,len),(10,54),(14,40),(18,w),(22,h),(34,stride*h)] {
+        data[at..at+4].copy_from_slice(&(value as u32).to_le_bytes());
+    }
+    data[26] = 1;
+    data[28] = 24;
+    let pixels = unsafe { core::slice::from_raw_parts(session.back.base() as *const u32, width * height) };
+    for row in 0..h {
+        for x in 0..w {
+            let color = pixels[((h - 1 - row) * scale) * width + x * scale].to_le_bytes();
+            let at = 54 + row * stride + x * 3;
+            data[at..at + 3].copy_from_slice(&color[..3]);
+        }
+    }
+    for number in 1..=9999u16 {
+        let mut path = *b"/SHOT0000.BMP";
+        for (index, divisor) in [1000, 100, 10, 1].into_iter().enumerate() {
+            path[5 + index] = b'0' + ((number / divisor) % 10) as u8;
+        }
+        let path = core::str::from_utf8(&path).unwrap();
+        match diskfs::create(path) {
+            Err(Error::Exists) => continue,
+            Err(error) => return Err(error),
+            Ok(()) => {
+                if let Err(error) = diskfs::save_image(path, data) {
+                    let _ = diskfs::delete(path);
+                    return Err(error);
+                }
+                return Ok(number);
+            }
+        }
+    }
+    Err(Error::Exists)
+}
 fn device()->Option<u32> {
     for bus in 0u16..256 {for slot in 0..32 {
         if crate::pci::read(bus as u8,slot,0,0)!=0x11111234 {continue;}
@@ -61,7 +108,7 @@ fn device()->Option<u32> {
 }
 pub(crate) fn start()->Result<(),&'static str> {start_size(800,600)}
 pub(crate) fn start_desktop()->Result<(),&'static str> {
-    let (w,h)=crate::display::requested();
+    let (w,h)=crate::display::desktop_mode();
     match start_scaled(w,h,crate::display::requested_scale()) {Ok(())=>{crate::debug::write_fmt(format_args!("Display: active {}x{}, scale {}%, logical {}x{}\n",physical_width(),physical_height(),crate::display_layout::scale(),width(),height()));Ok(())},Err(e) if (w,h)!=(800,600)=>{
         crate::debug::write_fmt(format_args!("Display: {}x{} unavailable: {}; falling back to 800x600\n",w,h,e));
         start_size(800,600)
@@ -75,6 +122,35 @@ pub(crate) fn start_scaled(w:u16,h:u16,percent:u16)->Result<(),&'static str> {
     };
     crate::display_layout::set_scaled(w,h,percent);
     if !crate::paging::status().enabled {return Err("Graphics requires protected paging.");}
+    if let Some([_, _, base, width, height, pitch, rgb]) = crate::multiboot::efi_handoff() {
+        if u32::from(w)>width || u32::from(h)>height { return Err("Desktop resolution exceeds the UEFI framebuffer."); }
+        let saved = Frames::new(1).ok_or("Not enough memory for graphics.")?;
+        let back = Frames::new((self::width()*self::height()*4).div_ceil(4096)).ok_or("Not enough memory for graphics.")?;
+        // A RAM copy of the last presented scene lets the compositor skip
+        // unchanged spans on the much slower firmware framebuffer.
+        let presented = if percent == 100 {
+            Frames::new((self::width() * self::height() * 4).div_ceil(4096))
+        } else { None };
+        if let Some(frame) = &presented {
+            unsafe { core::ptr::write_bytes(frame.base() as *mut u8, 0xff, self::width() * self::height() * 4); }
+        }
+        let font = Frames::new(1).ok_or("Not enough memory for the font.")?;
+        unsafe { core::ptr::copy_nonoverlapping(crate::ui_font::FONT.as_ptr(), font.base() as *mut u8, 4096); }
+        let left=(width-u32::from(w))/2;
+        let top=(height-u32::from(h))/2;
+        if (u32::from(w),u32::from(h))!=(width,height) {
+            let black=[0u8;MAX_ROW_BYTES];
+            for y in 0..height {
+                unsafe {copy_video(black.as_ptr(),(base+y*pitch) as *mut u8,width as usize * 4);}
+            }
+            crate::debug::write_fmt(format_args!("Display: centered {}x{} desktop in {}x{} UEFI output\n",w,h,width,height));
+        }
+        let base=base+top*pitch+left*4;
+        let mode = crate::vbe::Mode { base, width: w, height: h, pitch, bpp: 32, number: if rgb == 0 { 0xffff } else { 0xfffe } };
+        unsafe { SESSION = Some(Session { base, saved, back, presented, registers: None, font, native: Some(mode), cursor: (0,0), visible: false }); }
+        crate::debug::write_str("Graphics: UEFI GOP framebuffer\n");
+        return Ok(());
+    }
     let Some(base)=device() else{return start_native();};
     if !(0xb0c2..=0xb0c5).contains(&dispi(0))||dispi(4)&1!=0 {return Err("Display is not in a supported text state.");}
     if dispi(10) as usize*65536<physical_width()*physical_height()*4 {return Err("Not enough video memory.");}
@@ -88,7 +164,7 @@ pub(crate) fn start_scaled(w:u16,h:u16,percent:u16)->Result<(),&'static str> {
     for glyph in 0..256 {for row in 0..16 {
         unsafe {write_volatile((font.base() as *mut u8).add(glyph*16+row),read_volatile((saved.base() as *const u8).add((glyph*32+row)*4+2)));}
     }}
-    unsafe {*core::ptr::addr_of_mut!(SESSION)=Some(Session{base,saved,back,registers:Some(registers),font,native:None,cursor:crate::vga::cursor_position(),visible:crate::vga::cursor_visible()});}
+    unsafe {*core::ptr::addr_of_mut!(SESSION)=Some(Session{base,saved,back,presented:None,registers:Some(registers),font,native:None,cursor:crate::vga::cursor_position(),visible:crate::vga::cursor_visible()});}
     set_dispi(4,0);set_dispi(1,physical_width() as u16);set_dispi(2,physical_height() as u16);set_dispi(3,32);
     set_dispi(6,physical_width() as u16);set_dispi(8,0);set_dispi(9,0);set_dispi(4,0xc1);
     if dispi(1)!=physical_width() as u16||dispi(2)!=physical_height() as u16||dispi(3)!=32||dispi(4)&1==0 {
@@ -102,13 +178,17 @@ fn start_native()->Result<(),&'static str> {
     let back=Frames::new((width()*height()*4).div_ceil(4096)).ok_or("Not enough memory for graphics.")?;
     let font=crate::vbe::font()?;
     unsafe {for index in 0..4000 {write_volatile((saved.base() as *mut u8).add(index),read_volatile((0xb8000 as *const u8).add(index)));}}
-    unsafe {*core::ptr::addr_of_mut!(SESSION)=Some(Session{base:mode.base,saved,back,registers:None,font,native:Some(mode),cursor:crate::vga::cursor_position(),visible:crate::vga::cursor_visible()});}
+    unsafe {*core::ptr::addr_of_mut!(SESSION)=Some(Session{base:mode.base,saved,back,presented:None,registers:None,font,native:Some(mode),cursor:crate::vga::cursor_position(),visible:crate::vga::cursor_visible()});}
     if !crate::vbe::set_mode(mode) {restore();return Err("The BIOS refused the VESA graphics mode.");}
     crate::debug::write_fmt(format_args!("Graphics: BIOS VBE mode {:04x} base={:08x} pitch={} bpp={}\n",mode.number,mode.base,mode.pitch,mode.bpp));
     Ok(())
 }
 pub fn restore() {
     let session=unsafe {(*core::ptr::addr_of_mut!(SESSION)).take()};
+    if crate::multiboot::efi_handoff().is_some() {
+        crate::vga::repaint();
+        return;
+    }
     if let Some(session)=session {
         if session.native.is_some() {
             if crate::vbe::text_mode() {
@@ -134,6 +214,7 @@ fn put_pixel(session:&Session,index:usize,color:u32) {
 }
 fn put_physical_pixel(session:&Session,index:usize,color:u32) {
     if let Some(mode)=session.native {
+        let color = if mode.number == 0xffff { (color & 0xff00) | ((color & 255) << 16) | ((color >> 16) & 255) } else { color };
         let offset=(index/physical_width())*mode.pitch as usize+(index%physical_width())*(mode.bpp as usize/8);
         let address=(mode.base as *mut u8).wrapping_add(offset);
         unsafe {match mode.bpp {
@@ -223,23 +304,69 @@ unsafe fn copy_video(source:*const u8,destination:*mut u8,length:usize) {
     asm!("push esi", "mov esi, eax", "cld", "rep movsd", "pop esi",in("eax")source,inout("edi")destination=>_,inout("ecx")words=>_);
     for i in words*4..length {write_volatile(destination.add(i),core::ptr::read(source.add(i)));}
 }
-fn transfer_span(session:&Session,y:usize,left:usize,right:usize,row:&mut [u8;5120]) {
+fn transfer_span(session:&Session,y:usize,left:usize,right:usize,row:&mut [u8;MAX_ROW_BYTES],force:bool) {
     if left>=right {return;}
     if crate::display_layout::scale()!=100 {transfer_scaled_span(session,y,left,right,row);return;}
     let count=right-left;
     let source=unsafe {(session.back.base() as *const u32).add(y*width()+left)};
     let Some(mode)=session.native else {unsafe {copy_video(source as *const u8,(session.base as *mut u8).add((y*width()+left)*4),count*4);}return;};
     let bytes=mode.bpp as usize/8;let destination=(mode.base as *mut u8).wrapping_add(y*mode.pitch as usize+left*bytes);
-    if bytes==4 {unsafe {copy_video(source as *const u8,destination,count*4);}return;}
+    if let Some(frame) = &session.presented {
+        let previous = unsafe { core::slice::from_raw_parts_mut(
+            (frame.base() as *mut u32).add(y * width() + left), count) };
+        let pixels = unsafe { core::slice::from_raw_parts(source, count) };
+        transfer_gop(pixels, previous, destination, mode.number == 0xffff, force, row);
+        return;
+    }
+    if bytes==4 && mode.number != 0xffff {unsafe {copy_video(source as *const u8,destination,count*4);}return;}
     for x in 0..count {let color=unsafe {core::ptr::read(source.add(x))};let at=x*bytes;
-        if bytes==3 {row[at]=color as u8;row[at+1]=(color>>8) as u8;row[at+2]=(color>>16) as u8;}
+        if bytes==4 {row[at..at+4].copy_from_slice(&gop_rgb(color).to_le_bytes());}
+        else if bytes==3 {row[at]=color as u8;row[at+1]=(color>>8) as u8;row[at+2]=(color>>16) as u8;}
         else {let value=(((color>>19)&31)<<11|((color>>10)&63)<<5|((color>>3)&31)) as u16;row[at]=value as u8;row[at+1]=(value>>8) as u8;}
     }
     unsafe {copy_video(row.as_ptr(),destination,count*bytes);}
 }
+fn gop_rgb(color: u32) -> u32 {
+    (color & 0xff00) | ((color & 255) << 16) | ((color >> 16) & 255)
+}
+
+fn transfer_gop(pixels: &[u32], previous: &mut [u32], dest: *mut u8, rgb: bool, force: bool, row: &mut [u8; MAX_ROW_BYTES]) {
+    // Coalesce adjacent changed blocks into one write. Track only the scene,
+    // so pointer restoration explicitly forces the two small footprints.
+    const BLOCK: usize = 16;
+    let end = pixels.len();
+    let mut start = 0;
+    while start < end {
+        let next = (start + BLOCK).min(end);
+        if !force && pixels[start..next] == previous[start..next]
+            && !previous[start..next].contains(&u32::MAX) {
+            start = next;
+            continue;
+        }
+        let mut stop = next;
+        while stop < end {
+            let next = (stop + BLOCK).min(end);
+            if !force && pixels[stop..next] == previous[stop..next]
+                && !previous[stop..next].contains(&u32::MAX) { break; }
+            stop = next;
+        }
+        let source = &pixels[start..stop];
+        let bytes = source.len() * 4;
+        let input = if rgb {
+            for (out, &pixel) in row[..bytes].chunks_exact_mut(4).zip(source) {
+                out.copy_from_slice(&gop_rgb(pixel).to_le_bytes());
+            }
+            row.as_ptr()
+        } else { source.as_ptr().cast() };
+        unsafe { copy_video(input, dest.add(start * 4), bytes); }
+        previous[start..stop].copy_from_slice(source);
+        start = stop;
+    }
+}
+
 // Scale composition as one surface: the app ABI, font metrics, layout and
 // hit testing all stay in logical pixels. No app can access the framebuffer.
-fn transfer_scaled_span(session:&Session,y:usize,left:usize,right:usize,row:&mut [u8;5120]) {
+fn transfer_scaled_span(session:&Session,y:usize,left:usize,right:usize,row:&mut [u8;MAX_ROW_BYTES]) {
     use crate::display_layout::{edge,sample};
     let (pw,ph)=(physical_width(),physical_height());let (lw,lh)=(width(),height());
     let (first,last)=(edge(left,pw,lw),edge(right,pw,lw));
@@ -252,6 +379,7 @@ fn transfer_scaled_span(session:&Session,y:usize,left:usize,right:usize,row:&mut
             let packed=(((color>>19)&31)<<11|((color>>10)&63)<<5|((color>>3)&31)) as u16;
             row[at..at+2].copy_from_slice(&packed.to_le_bytes());
         }else {
+            let color = if session.native.is_some_and(|mode| mode.number == 0xffff) { gop_rgb(color) } else { color };
             row[at]=color as u8;row[at+1]=(color>>8) as u8;row[at+2]=(color>>16) as u8;
             if bytes==4 {row[at+3]=0;}
         }
@@ -260,48 +388,98 @@ fn transfer_scaled_span(session:&Session,y:usize,left:usize,right:usize,row:&mut
         unsafe {copy_video(row.as_ptr(),(session.base as *mut u8).add(py*pitch+first*bytes),(last-first)*bytes);}
     }
 }
-fn present_area(x:i32,y:i32,w:i32,h:i32,cursor:Option<(i32,i32)>) {
+fn present_area(x:i32,y:i32,w:i32,h:i32,cursor:Option<(i32,i32)>,force:bool) {
     if w<=0||h<=0 {return;}
     let session=unsafe {(&*core::ptr::addr_of!(SESSION)).as_ref().unwrap()};
     let left=x.clamp(0,width() as i32) as usize;let right=x.saturating_add(w).clamp(0,width() as i32) as usize;
-    let mut buffer=[0u8;5120];
+    let mut buffer=[0u8;MAX_ROW_BYTES];
     for row in y.max(0)..y.saturating_add(h).min(height() as i32) {
-        if let Some((cx,cy))=cursor {if row>=cy&&row<cy+24 {
-            transfer_span(session,row as usize,left,right.min(cx.max(0) as usize),&mut buffer);
-            transfer_span(session,row as usize,left.max((cx+16).max(0) as usize),right,&mut buffer);continue;
+        if let Some((cx,cy))=cursor {if row>=cy&&row<cy+POINTER_HEIGHT {
+            transfer_span(session,row as usize,left,right.min(cx.max(0) as usize),&mut buffer,force);
+            transfer_span(session,row as usize,left.max((cx+POINTER_WIDTH).max(0) as usize),right,&mut buffer,force);continue;
         }}
-        transfer_span(session,row as usize,left,right,&mut buffer);
+        transfer_span(session,row as usize,left,right,&mut buffer,force);
     }
 }
-pub(crate) fn present_rect(x:i32,y:i32,w:i32,h:i32) {present_area(x,y,w,h,None);}
+pub(crate) fn present_rect(x:i32,y:i32,w:i32,h:i32) {present_area(x,y,w,h,None,true);}
 pub(crate) fn paint(draw: impl FnOnce(&mut Canvas<'_>)) {
     let session = unsafe { (&*core::ptr::addr_of!(SESSION)).as_ref().unwrap() };
     let data = unsafe { core::slice::from_raw_parts_mut(session.back.base() as *mut u32, width()*height()) };
     draw(&mut Canvas::new(data, width(), height(), width()).unwrap());
 }
-pub(crate) fn present_guarded(x:i32,y:i32,w:i32,h:i32,cursor:(i32,i32)) {present_area(x,y,w,h,Some(cursor));}
+pub(crate) fn present_guarded(x:i32,y:i32,w:i32,h:i32,cursor:(i32,i32)) {present_area(x,y,w,h,Some(cursor),false);}
 // Place the new cursor first, then erase the old footprint without touching it.
 // Subsequent window transfers exclude the new footprint, keeping it visible
 // for the entire copy rather than hiding it until a large repaint finishes.
 pub(crate) fn move_pointer(old:(i32,i32),new:(i32,i32)) {
-    present_rect(new.0,new.1,16,24);pointer(new.0,new.1);
-    present_guarded(old.0,old.1,16,24,new);
+    present_rect(new.0,new.1,POINTER_WIDTH,POINTER_HEIGHT);pointer(new.0,new.1);
+    present_area(old.0,old.1,POINTER_WIDTH,POINTER_HEIGHT,Some(new),true);
 }
-const POINTER:[&[u8];24]=[
+// Include the shadow in both repaint and restoration bounds.
+const POINTER_WIDTH:i32=17;
+const POINTER_HEIGHT:i32=25;
+const POINTER:[&[u8;16];21]=[
     b"B...............",b"BB..............",b"BWB.............",b"BWWB............",
     b"BWWWB...........",b"BWWWWB..........",b"BWWWWWB.........",b"BWWWWWWB........",
     b"BWWWWWWWB.......",b"BWWWWWWWWB......",b"BWWWWWWWWWB.....",b"BWWWWWWWWWWB....",
     b"BWWWWWWBBBBBB...",b"BWWWBWWB........",b"BWWB.BWWB.......",b"BWB..BWWB.......",
     b"BB....BWWB......",b"B.....BWWB......",b".......BWWB.....",b".......BWWB.....",
-    b"........BB......",b"................",b"................",b"................",
+    b"........BB......",
 ];
+
+const fn pointer_shadow() -> [[u8; POINTER_WIDTH as usize]; POINTER_HEIGHT as usize] {
+    // A five-tap Gaussian approximation in each axis, centered two pixels
+    // below and to the right of the arrow.
+    let weights = [1, 4, 6, 4, 1];
+    let mut mask = [[0; POINTER_WIDTH as usize]; POINTER_HEIGHT as usize];
+    let mut y = 0;
+    while y < mask.len() {
+        let mut x = 0;
+        while x < mask[y].len() {
+            let mut weight = 0;
+            let mut dy = 0;
+            while dy < weights.len() && dy <= y {
+                let mut dx = 0;
+                while dx < weights.len() && dx <= x {
+                    let (sx, sy) = (x - dx, y - dy);
+                    if sy < POINTER.len() && sx < POINTER[sy].len() && POINTER[sy][sx] != b'.' {
+                        weight += weights[dx] * weights[dy];
+                    }
+                    dx += 1;
+                }
+                dy += 1;
+            }
+            mask[y][x] = ((weight * 96 + 128) / 256) as u8;
+            x += 1;
+        }
+        y += 1;
+    }
+    mask
+}
+
+const POINTER_SHADOW: [[u8; POINTER_WIDTH as usize]; POINTER_HEIGHT as usize] = pointer_shadow();
+
 pub(crate) fn pointer(x:i32,y:i32) {
     let session=unsafe {(&*core::ptr::addr_of!(SESSION)).as_ref().unwrap()};
-    for (row,pattern) in POINTER.iter().enumerate() {for (column,&pixel) in pattern.iter().enumerate() {
+    let (width,height)=(width(),height());
+    let background=unsafe {core::slice::from_raw_parts(session.back.base() as *const u32,width*height)};
+    for (row,shadow) in POINTER_SHADOW.iter().enumerate() {for (column,&alpha) in shadow.iter().enumerate() {
         let(px,py)=(x+column as i32,y+row as i32);
-        if pixel!=b'.'&&px>=0&&py>=0&&px<width() as i32&&py<height() as i32 {
-            put_pixel(session,py as usize*width()+px as usize,if pixel==b'W' {0xffffff}else{0});
-        }
+        if px<0||py<0||px>=width as i32||py>=height as i32 {continue;}
+        let index=py as usize*width+px as usize;
+        let color=match POINTER.get(row).and_then(|pattern| pattern.get(column)).copied().unwrap_or(b'.') {
+            b'W'=>0xffffff,
+            b'B'=>0,
+            _ if alpha != 0 => {
+                let underlying=background[index];
+                let keep = 256 - u32::from(alpha);
+                let red_blue = (((underlying & 0xff00ff) * keep) >> 8) & 0xff00ff;
+                let green = (((underlying & 0x00ff00) * keep) >> 8) & 0x00ff00;
+                red_blue | green
+            }
+            _=>continue,
+        };
+        put_pixel(session,index,color);
     }}
 }
 fn bevel(canvas:&mut Canvas,x:i32,y:i32,w:i32,h:i32,pressed:bool) {
@@ -482,7 +660,7 @@ pub fn desktop_demo() {
         let Some(entry)=catalog.entries.get(index).filter(|_|index<catalog.len) else{return;};
         let name=core::str::from_utf8(&entry.path[..entry.path_len]).unwrap();
         crate::debug::write_fmt(format_args!("Desktop: launch {}\n",name));
-        let ok=crate::launch_program(name,"");message.fill(b' ');
+        let ok=crate::shell_commands::launch_program(name,"");message.fill(b' ');
         let prefix=if ok {b"Returned from " as &[u8]}else{b"Cannot launch "};message[..prefix.len()].copy_from_slice(prefix);
         let end=prefix.len()+entry.label_len;message[prefix.len()..end].copy_from_slice(&entry.label[..entry.label_len]);
         let suffix=if ok {b". Apps to run another." as &[u8]}else{b"; ESC shows details."};message[end..end+suffix.len()].copy_from_slice(suffix);
@@ -524,8 +702,11 @@ fn desktop_session(state:&mut crate::desktop_ui::State,catalog:&crate::app_catal
 
 fn draw_title(c:&mut Canvas<'_>,state:&crate::app_window_ui::State,title:&[u8],blocks:Option<u32>) {
     use crate::canvas::text::{self,Font};
-    let r=state.window.rect;let x=r.x+12;
-    let right=if state.minimizable {state.minimize_button().x}else if state.limits.is_some(){state.maximize_button().x}else{state.window.close().x};
+    let r=state.window.rect;
+    let (x,right) = if state.minimizable {
+        let last = if state.limits.is_some() {state.maximize_button()} else {state.minimize_button()};
+        (last.x+last.w+8, r.x+r.w-4)
+    } else { (r.x+12, if state.limits.is_some() { state.maximize_button().x } else { state.close_button().x }) };
     let available=(right-x-6).max(0) as u32;
     let ink=crate::theme_model::ink(if state.focused {crate::theme::get().title}else{0x707070});
     let reserved=if blocks.is_some() {available.min(80)}else{0};
@@ -563,15 +744,21 @@ pub(crate) fn app_scene(state:&crate::app_window_ui::State,title:&[u8],surface:&
 pub(crate) struct WindowView<'a> {pub ui:crate::app_window_ui::State,pub notice:&'a crate::message_dialog::Notice,pub title:&'a[u8],pub pixels:&'a[u32],pub io_blocks:Option<u32>}
 fn modern_window(c:&mut Canvas<'_>,view:&WindowView<'_>) {
     let s=&view.ui;let r=s.window.rect;let bar=s.title();
-    c.rect(r.x+3,r.y+3,r.w,r.h,0x122333);c.rect(r.x,r.y,r.w,r.h,crate::desktop_paint::BORDER);c.rect(r.x+1,r.y+1,r.w-2,r.h-2,crate::desktop_paint::PANEL);
-    let title=if s.focused {crate::theme::get().title}else{0x536c80};c.rect(bar.x,bar.y,bar.w,bar.h,title);draw_title(c,s,view.title,view.io_blocks);
-    let ink=crate::theme_model::ink(title);
-    if s.focused {c.rect(bar.x,bar.y+bar.h-1,bar.w,1,crate::desktop_paint::ACCENT);}
-    if s.minimizable {let b=s.minimize_button();if s.minimize_pressed(){c.rect(b.x,b.y,b.w,b.h,0x3b708e);}c.rect(b.x+4,b.y+12,10,2,ink);}
-    if s.limits.is_some() {let b=s.maximize_button();if s.maximize_pressed(){c.rect(b.x,b.y,b.w,b.h,0x3b708e);}if s.is_maximized(){c.rect(b.x+7,b.y+4,8,8,ink);c.rect(b.x+8,b.y+6,6,5,title);}c.rect(b.x+4,b.y+6,9,8,ink);c.rect(b.x+5,b.y+8,7,5,title);}
-    let b=s.window.close();if s.close_pressed(){c.rect(b.x,b.y,b.w,b.h,0xa54242);}c.line((b.x+5,b.y+5),(b.x+12,b.y+12),ink);c.line((b.x+12,b.y+5),(b.x+5,b.y+12),ink);
+    c.rect(r.x+3,r.y+3,r.w,r.h,0x122333);crate::desktop_paint::relief(c,r,0xa3aebb,false);
+    let title=if s.focused {crate::theme::get().title}else{0x536c80};crate::desktop_paint::relief(c,bar,title,false);draw_title(c,s,view.title,view.io_blocks);
+    use crate::{desktop_paint::relief, desktop_ui::Rect};
+    // Motif-style relief symbols: a horizontal bar, a small tile and a large tile.
+    let mut control = |b: Rect, pressed: bool, w: i32, h: i32, inset: bool| {
+        relief(c,b,title,pressed);
+        let x = b.x + (b.w-w)/2 + i32::from(pressed);
+        let y = b.y + (b.h-h)/2 + i32::from(pressed);
+        relief(c,Rect{x,y,w,h},title,inset != pressed);
+    };
+    control(s.close_button(), s.close_pressed(), 14, 6, false);
+    if s.minimizable { control(s.minimize_button(), s.minimize_pressed(), 6, 6, false); }
+    if s.limits.is_some() { control(s.maximize_button(), s.maximize_pressed(), 12, 12, s.is_maximized()); }
 }
-pub(crate) fn multi_scene(views:&[Option<WindowView<'_>>;4],order:&[usize;4],shell:Option<&crate::desktop_shell::Shell>,damage:crate::desktop_ui::Rect) {
+pub(crate) fn multi_scene<const N:usize>(views:&[Option<WindowView<'_>>;N],order:&[usize;N],shell:Option<&crate::desktop_shell::Shell>,damage:crate::desktop_ui::Rect) {
     let session=unsafe {(&*core::ptr::addr_of!(SESSION)).as_ref().unwrap()};
     let data=unsafe {core::slice::from_raw_parts_mut(session.back.base() as *mut u32,width()*height())};let font=&crate::ui_font::FONT;
     if let Some(shell)=shell {let mut c=Canvas::new(data,width(),height(),width()).unwrap().clipped(damage.x,damage.y,damage.w,damage.h);crate::desktop_paint::background(&mut c,shell,crate::theme::get().desktop);}else {let mut c=Canvas::new(data,width(),height(),width()).unwrap().clipped(damage.x,damage.y,damage.w,damage.h);c.rect(0,0,width() as i32,height() as i32,crate::theme::get().desktop);c.text(24,40,crate::theme_model::ink(crate::theme::get().desktop),if shell.is_some() {b"Xinyi desktop"}else{b"Xinyi multitasking"},font);c.text(24,64,crate::theme_model::ink(crate::theme::get().desktop),shell.map_or(b"Drag windows. ESC exits demo. Ctrl+Alt+K stops focused app." as &[u8],|s|&s.message[..s.length]),font);c.rect(0,0,800,24,0xc4c4c4);c.rect(0,22,800,2,0xffffff);c.text(12,5,0,b"Independent programs | Keyboard goes to the focused window",font);}

@@ -5,11 +5,22 @@
 #[path="../src/desktop_ui.rs"]mod desktop_ui;
 #[path="../src/window_protocol.rs"]mod window_protocol;
 #[path="../src/app_window_ui.rs"]mod app_window_ui;
+#[path="../src/key_codes.rs"]mod key_codes;
 #[path="../src/desktop_shell.rs"]mod desktop_shell;
 #[test]fn config_is_bounded_and_rejects_unknown_sizes() {
     for (w,h) in display_layout::MODES {let b=display_layout::encode(w,h);assert_eq!(display_layout::decode(&b),Some((w,h)));for n in 0..8 {assert!(display_layout::decode(&b[..n]).is_none());}}
-    assert!(display_layout::decode(&display_layout::encode(1920,1080)).is_none());
+    assert!(display_layout::decode(&display_layout::encode(2560,1440)).is_none());
     assert!(display_layout::decode(b"XDP2\x00\x04\x00\x03").is_none());
+}
+
+#[test]
+fn combined_preferences_validate_display_size_and_scale_together() {
+    use display_layout::{decode_preferences, encode_preferences};
+    let record=encode_preferences(1280,1024,125);
+    assert_eq!(decode_preferences(&record),Some((1280,1024,125)));
+    for len in 0..record.len() {assert!(decode_preferences(&record[..len]).is_none());}
+    assert!(decode_preferences(&encode_preferences(800,600,150)).is_none());
+    assert!(decode_preferences(&encode_preferences(2560,1440,100)).is_none());
 }
 #[test]fn higher_resolution_work_area_controls_pointer_and_maximise_agree() {
     use desktop_shell::Shell;
@@ -30,6 +41,16 @@
     dragged.update(mouse_packet::Event{dx:-250,dy:-190,buttons:1,lost:false,wheel:0});
     dragged.update(mouse_packet::Event{dx:900,dy:0,buttons:1,lost:false,wheel:0});
     assert!(dragged.window.rect.x>800,"Window drag must use the expanded work area");
+    for &(w,h) in &display_layout::MODES {
+        display_layout::set(w,h);
+        shell.tasks=core::array::from_fn(|i|Some(desktop_shell::Task{pid:i as u32+1,name:*b"TEST    ",length:4}));
+        for i in 0..desktop_shell::TASKS {
+            let r=shell.task(i);
+            assert!(r.x+r.w<=Shell::pager(0).x && r.y+r.h<=h as i32);
+            shell.x=r.x+r.w/2; shell.y=r.y+r.h/2;
+            assert_eq!(shell.hit(),Some(desktop_shell::Hit::Task(i)));
+        }
+    }
     display_layout::set_scaled(1280,1024,125);
     assert_eq!((display_layout::width(),display_layout::height()),(1024,819));
     let mut motion=display_layout::PointerMotion::new();

@@ -16,11 +16,13 @@ pub fn valid_path(path:&[u8])->bool {
 }
 #[derive(Clone,Copy,Debug)]pub struct Placement{pub x:u32,pub y:u32,pub width:u32,pub height:u32,sx:u32,sy:u32,sw:u32,sh:u32}
 impl Placement{
- pub fn new(sw:u32,sh:u32,dw:u32,dh:u32,mode:u8)->Option<Self>{if sw==0||sh==0||dw==0||dh==0||sw>2048||sh>2048||dw>1280||dh>1024||mode>2{return None;}let(mut w,mut h,mut cropw,mut croph)=(dw,dh,sw,sh);
+ pub fn new(sw:u32,sh:u32,dw:u32,dh:u32,mode:u8)->Option<Self>{if sw==0||sh==0||dw==0||dh==0||sw>2048||sh>2048||dw>1920||dh>1080||mode>2{return None;}let(mut w,mut h,mut cropw,mut croph)=(dw,dh,sw,sh);
   if mode==0{if sw as u64*dh as u64>sh as u64*dw as u64{h=((sh as u64*dw as u64/sw as u64) as u32).max(1);}else{w=((sw as u64*dh as u64/sh as u64) as u32).max(1);}}
   else if mode==1{if sw as u64*dh as u64>sh as u64*dw as u64{cropw=((sh as u64*dw as u64/dh as u64) as u32).max(1);}else{croph=((sw as u64*dh as u64/dw as u64) as u32).max(1);}}
   else{w=sw.min(dw);h=sh.min(dh);cropw=w;croph=h;}
   Some(Self{x:(dw-w)/2,y:(dh-h)/2,width:w,height:h,sx:(sw-cropw)/2,sy:(sh-croph)/2,sw:cropw,sh:croph})
  }
- pub fn source(&self,x:u32,y:u32)->(u32,u32){(self.sx+((x as u64*2+1)*self.sw as u64/(self.width as u64*2)) as u32,self.sy+((y as u64*2+1)*self.sh as u64/(self.height as u64*2)) as u32)}
+ pub fn source_x(&self,x:u32)->u32 {self.sx+(x*2+1)*self.sw/(self.width*2)}
+ pub fn source_y(&self,y:u32)->u32 {self.sy+(y*2+1)*self.sh/(self.height*2)}
+ pub fn source(&self,x:u32,y:u32)->(u32,u32){(self.source_x(x),self.source_y(y))}
 }

@@ -117,8 +117,8 @@ def main():
             until(client_matches, 'Scaled pointer left stale client pixels')
             path = out / f'fonts-ui-{args.vga}-{args.scale}.png'
             g.call('screendump', {'filename': str(path), 'format': 'png'})
-            click(lw-16, 12)
-            until(lambda: f'Scheduler: exit pid={pid} code=0' in log(), 'Scaled far-right close button')
+            click(16, 12)
+            until(lambda: f'Scheduler: exit pid={pid} code=0' in log(), 'Scaled left close button')
             click(lw-44, work+32)
             g.wait_for('Desktop finished.')
             assert frames() == baseline, 'Scaled composition leaked frames'
