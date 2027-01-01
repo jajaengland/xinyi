@@ -49,6 +49,7 @@ def main():
                     try:
                         if fn():return
                     except AssertionError:pass
+                    if time.monotonic()>=end: g.call('screendump',{'filename':str(out/'app-install-failure.png'),'format':'png'})
                     assert time.monotonic()<end,message+'\n'+log()[-2200:];time.sleep(.04)
             until(lambda:'Desktop scheduler: ready' in log(),'desktop')
             def launch(query):
@@ -88,13 +89,17 @@ def main():
             click(x+width-84,y+324);time.sleep(.2);assert 'APPS/SAMPLE' not in inspect_tree(image,2048)[1],'Cancelled installation wrote an app'
             install_button();click(x+width-188,y+324);until(lambda:'APPS/SAMPLE/ASSETS/MORE/DATA.TXT' in inspect_tree(image,2048)[0],'Files install')
             assert inspect_tree(image,2048)[0]['APPS/SAMPLE/ASSETS/EMPTY.TXT']==b''
+            g.dismiss_dialogs(files_pid,wait=True)
             sample=launch('sample')
             # Return Files to /APPS, select the installed folder and try removing a live app.
             click(*task_button(0));g.key('backspace');g.key('home');g.key('ret');time.sleep(.3);g.key('end');remove_button();g.key('y');time.sleep(.4)
+            until(lambda:'Folder is in use.' in log(),'Expected busy-app warning')
+            g.dismiss_dialogs(files_pid,wait=True)
             assert 'APPS/SAMPLE/SAMPLE.BIN' in inspect_tree(image,2048)[0],'Removed a running app'
             click(*task_button(1));g.key('alt-f4');until(lambda:f'Scheduler: exit pid={sample} ' in log(),'sample close')
             click(*task_button(0));remove_button();g.key('n');assert 'APPS/SAMPLE/SAMPLE.BIN' in inspect_tree(image,2048)[0]
             remove_button();g.key('y');until(lambda:'APPS/SAMPLE' not in inspect_tree(image,2048)[1],'Files removal')
+            g.dismiss_dialogs(files_pid,wait=True)
             assert inspect_tree(image,2048)[0]['INBOX/SAMPLE/ASSETS/MORE/DATA.TXT']==b'keep this asset','Source assets were removed'
             g.call('screendump',{'filename':str(out/'app-installation.png'),'format':'png'})
             g.key('alt-f4');until(lambda:f'Scheduler: exit pid={files_pid} ' in log(),'Files close');click(*SHELL_BUTTON);g.wait_for('Desktop finished.')
