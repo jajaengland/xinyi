@@ -31,8 +31,7 @@ def main():
             baseline=frames();desktop_start=len(log());g.type('desktop\n');until(lambda:'Desktop scheduler: ready' in log()[desktop_start:],'desktop')
             files,_=inspect_tree(image,2048);names=sorted(k.split('/')[-1][:-4] for k in files if k.startswith('APPS/') and k.endswith(('.BIN','.ELF')))
             def menu(name):
-                marker=len(log());g.key('ctrl-esc');g.key('home')
-                for _ in range(names.index(name)):g.key('down')
+                marker=len(log());g.key('ctrl-esc');g.select_app(names.index(name))
                 g.key('ret');return marker
             def launch(name):
                 marker=menu(name);until(lambda:re.search(r'Desktop: launch pid=(\d+) path=/APPS/(?:[A-Z0-9_]+/)?'+name,log()[marker:]),'launch '+name)

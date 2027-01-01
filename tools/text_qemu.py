@@ -33,8 +33,7 @@ def main():
             g.type('desktop\n');until(lambda:'Desktop scheduler: ready' in log(),'desktop')
             names=sorted(k.split('/')[-1][:-4] for k in inspect_tree(image,2048)[0] if k.startswith('APPS/') and k.endswith(('.BIN','.ELF')))
             def launch(name):
-                start=len(log());g.key('ctrl-esc');g.key('home')
-                for _ in range(names.index(name)):g.key('down')
+                start=len(log());g.key('ctrl-esc');g.select_app(names.index(name))
                 g.key('ret');until(lambda:re.search(r'Desktop: launch pid=(\d+) path=/APPS/(?:[A-Z0-9_]+/)?'+name,log()[start:]),'launch '+name)
                 pid=int(re.search(r'Desktop: launch pid=(\d+) ',log()[start:])[1]);until(lambda:f'Multiwindow: open pid={pid} ' in log(),'open '+name);return pid
             def current(pid):
@@ -56,11 +55,11 @@ def main():
                     dx=max(-80,min(80,x-position[0]));dy=max(-80,min(80,y-position[1]))
                     g.call('input-send-event',{'events':[{'type':'rel','data':{'axis':'x','value':dx}},{'type':'rel','data':{'axis':'y','value':dy}}]});position[0]+=dx;position[1]+=dy;time.sleep(.02)
                 for down in [True,False]:g.call('input-send-event',{'events':[{'type':'btn','data':{'button':'left','down':down}}]});time.sleep(.07)
-            _,_,_,x,y=current(fonts);click(x+60,y+15);click(x+60,y+15)
+            _,_,_,x,y=current(fonts);click(x+100,y+15);click(x+100,y+15)
             until(lambda:current(fonts)[1:3]==(792,512),'maximize acknowledgement')
             until(lambda:pixel(776,161)==0x3273bb,'maximized full-width wrap box')
             g.call('screendump',{'filename':str(out/f'fonts-{a.vga}.png'),'format':'png'})
-            _,_,_,x,y=current(fonts);click(x+60,y+15);click(x+60,y+15)
+            _,_,_,x,y=current(fonts);click(x+100,y+15);click(x+100,y+15)
             until(lambda:current(fonts)[1:3]==(640,432),'restore acknowledgement')
             until(lambda:pixel(624,161)==0x3273bb,'restored wrap box')
             g.key('esc');until(lambda:f'Scheduler: exit pid={fonts} code=0' in log(),'Fonts close');g.key('q');until(lambda:f'Scheduler: exit pid={counter} code=0' in log(),'Counter close')

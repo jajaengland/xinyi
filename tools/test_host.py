@@ -41,7 +41,13 @@ def execute(command, log, timeout):
 
 def run_suite(name, path, output, rustc, timeout):
     start = time.monotonic()
-    binary = output / (name + ('-tests.exe' if os.name == 'nt' else '-tests'))
+    # Preserve evidence without accumulating executables and PDBs on every run.
+    with tempfile.TemporaryDirectory(prefix=name+'-', dir=output) as work:
+        binary = Path(work) / (name + ('-tests.exe' if os.name == 'nt' else '-tests'))
+        return compile_and_test(name, path, output, rustc, timeout, start, binary)
+
+
+def compile_and_test(name, path, output, rustc, timeout, start, binary):
     compile_log, test_log = output / f'{name}-compile.log', output / f'{name}-test.log'
     code, timed_out = execute([rustc, '--edition=2021', '--test', str(path), '-o', str(binary)], compile_log, timeout)
     result = dict(suite=name, source=str(path.relative_to(ROOT)), status='failed', phase='compile',

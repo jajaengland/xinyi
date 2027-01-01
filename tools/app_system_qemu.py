@@ -52,12 +52,12 @@ def main():
                 for down in [True,False]:g.call('input-send-event',{'events':[{'type':'btn','data':{'button':'left','down':down}}]});time.sleep(.07)
             def mem(address,n):
                 f=d/'memory.bin';g.call('human-monitor-command',{'command-line':f'pmemsave {address:#x} {n} "{f.as_posix()}"'});return f.read_bytes()
-            def text(pid,y,length=78):
-                addr,w,_,_,_=window(pid);pixels=array('I');pixels.frombytes(mem(addr+y*w*4,w*16*4));fg=0xffffff if pixels[8]==0x2b5268 else 0
-                return ''.join(glyphs.get(bytes(pixels[dy*w+8+col*8+dx]==fg for dy in range(16) for dx in range(8)),'?') for col in range(length)).rstrip()
+            def text(pid,y,length=78,x=8):
+                addr,w,_,_,_=window(pid);pixels=array('I');pixels.frombytes(mem(addr+y*w*4,w*16*4));fg=0xffffff if pixels[x]==0x2b5268 else 0
+                return ''.join(glyphs.get(bytes(pixels[dy*w+x+col*8+dx]==fg for dy in range(16) for dx in range(8)),'?') for col in range(length)).rstrip()
             def open_file(name):
-                until(lambda:any(text(files,80+i*16,12)==name for i in range(8)),'file list '+name)
-                row=next(i for i in range(8) if text(files,80+i*16,12)==name);_,_,_,x,y=window(files);click(x+40,y+34+80+row*16+8);start=len(log());g.key('ret');return start
+                until(lambda:any(text(files,80+i*16,12,x=120)==name for i in range(8)),'file list '+name)
+                row=next(i for i in range(8) if text(files,80+i*16,12,x=120)==name);_,_,_,x,y=window(files);click(x+152,y+34+80+row*16+8);start=len(log());g.key('ret');return start
             def associated(name,start):
                 until(lambda:re.search(r'Desktop: terminal launch pid=(\d+) name=/APPS/(?:[A-Z0-9_]+/)?'+name,log()[start:]),'associated '+name)
                 pid=int(re.search(r'Desktop: terminal launch pid=(\d+)',log()[start:])[1]);until(lambda:f'Multiwindow: open pid={pid}' in log(),'associated window '+name);return pid

@@ -31,8 +31,7 @@ def main():
             g.type('desktop\n');until(lambda:'Desktop scheduler: ready' in log(),'desktop startup')
             names=sorted(k.split('/')[-1][:-4] for k in files if k.startswith('APPS/') and k.endswith(('.BIN','.ELF')))
             def launch(name):
-                start=len(log());g.key('ctrl-esc');g.key('home')
-                for _ in range(names.index(name)):g.key('down')
+                start=len(log());g.key('ctrl-esc');g.select_app(names.index(name))
                 g.key('ret');until(lambda:re.search(r'Desktop: launch pid=(\d+) path=/APPS/(?:[A-Z0-9_]+/)?'+name,log()[start:]),'launch '+name)
                 pid=int(re.search(r'Desktop: launch pid=(\d+) ',log()[start:])[1]);return pid,start
             counter,_=launch('COUNTER');until(lambda:f'Multiwindow: open pid={counter} ' in log(),'counter window')

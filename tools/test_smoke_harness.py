@@ -14,6 +14,7 @@ class StartupEvidenceTests(unittest.TestCase):
         fixtures.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='xinyi-smoke-harness-', dir=fixtures) as temporary:
             root = Path(temporary)
+            (root / 'Cargo.toml').write_text('[package]\nversion = "0.0.0"\n')
             kernel = root / 'dummy-kernel'
             kernel.write_bytes(b'not booted')
             arguments = ['smoke.py', '--qemu', str(root / 'missing-qemu'), '--kernel', str(kernel)]

@@ -104,7 +104,7 @@ def main():
     build_target = ROOT / 'target/ci-kernel'
     env['CARGO_TARGET_DIR'] = str(build_target)
     def run(command): subprocess.run(command, cwd=ROOT, env=env, check=True)
-    run(['cargo', '+nightly', 'build', '--release', '-Z', 'build-std=core'])
+    run([sys.executable, str(ROOT/'tools/build_kernel.py')])
     kernel = build_target / 'i686-unknown-none/release/rust-os'
     image = output / 'xinyi.img'
     with tempfile.TemporaryDirectory(prefix='qemu-package-', dir=ROOT/'target') as temporary:

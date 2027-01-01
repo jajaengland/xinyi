@@ -143,6 +143,14 @@ class Guest:
                 key = "shift-" + character.lower()
             self.key(key)
 
+    def select_app(self, index):
+        """Select an app by row and column in the open two-column menu."""
+        self.key('home')
+        for _ in range(index // 2):
+            self.key('down')
+        if index % 2:
+            self.key('right')
+
     def command(self, text, expected):
         self.type("clear\n")
         self.wait_for("xinyi:/")
@@ -176,6 +184,7 @@ def main():
     args = parser.parse_args()
     if not args.qemu or not args.kernel.is_file():
         parser.error("QEMU and a built kernel are required")
+    kernel_version = re.search(r'^version\s*=\s*"([^"]+)"', (ROOT / "Cargo.toml").read_text(), re.M)[1]
     output = ROOT / "target/smoke"
     output.mkdir(parents=True, exist_ok=True)
     transcript = []
@@ -189,7 +198,7 @@ def main():
                     guest = Guest(args.qemu, args.kernel.resolve(), directory)
                     if mode == "shell":
                         for command, expected in [
-                            ("version", "Xinyi kernel version 0.1.0"),
+                            ("version", "Xinyi kernel version " + kernel_version),
                             ("memory", "0x00100000-0x07fe0000 available"),
                             ("paging", "Paging: enabled"),
                             ("frames", "Freed:"),
