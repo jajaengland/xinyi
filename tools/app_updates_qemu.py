@@ -63,8 +63,11 @@ def main():
                 g.key('q');until(lambda:f'Scheduler: exit pid={pid} code=0' in log(),'Close '+str(pid))
             names=sorted({path.split('/')[-1][:-4] for path in inspect_tree(image,2048)[0] if path.startswith('APPS/') and path.endswith(('.BIN','.ELF'))})
             start=len(log());g.key('ctrl-esc');index=names.index('P39')
-            for _ in range(index//16):click(444,530)
-            click(48+(index%2)*228,188+((index%16)//2)*44)
+            # Jump to the bottom of the scrollbar, then click the visible card.
+            click(470,510)
+            slot=index-2*max(0,(len(names)+1)//2-8)
+            assert 0<=slot<16
+            click(48+(slot%2)*218,204+(slot//2)*44)
             close(launched('P39',start))
             start=len(log());g.key('ctrl-esc');g.select_app(names.index('P09'))
             g.key('ret');close(launched('P09',start))
@@ -79,7 +82,8 @@ def main():
             pos=re.search(r'Multiwindow: open pid='+str(files_pid)+r' .*pos=(\d+),(\d+)',log()[start:]);fx,fy=map(int,pos.groups())
             g.key('home');g.key('down') # NEW contains SAMPLE, then RUNBOX.
             def update_menu():
-                click(fx+8+60,fy+34+104,'right');click(fx+8+140,fy+34+339)
+                click(fx+8+640-40,fy+34+16)
+                click(fx+8+640-140,fy+34+32+4+10*22+11)
             update_menu();g.key('n')
             assert inspect_tree(image,2048)[0]['APPS/RUNBOX/DATA.TXT']==b'old asset','Cancelled Files update wrote data'
             update_menu();g.key('y')
@@ -89,6 +93,7 @@ def main():
                     return entries.get('APPS/RUNBOX/DATA.TXT')==b'new asset' and entries.get('APPS/_UPD.ID')==b'RUNBOX'
                 except AssertionError:return False
             until(updated,'Confirmed Files update did not publish replacement')
+            g.dismiss_dialogs(files_pid,wait=True)
             g.key('ctrl-q');until(lambda:f'Scheduler: exit pid={files_pid} code=0' in log(),'Files close')
             g.key('esc');g.wait_for('Desktop finished.');assert frames()==baseline,'Paged apps or busy probe leaked frames'
             check('finish')
